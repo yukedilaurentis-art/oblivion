@@ -26,7 +26,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: 'npm'
 
       - name: Read app metadata
         id: meta
@@ -48,7 +47,7 @@ jobs:
           '
 
       - name: Install dependencies
-        run: npm ci || npm install
+        run: npm install --no-audit --no-fund
 
       - name: Build web app
         run: npm run build
@@ -65,7 +64,7 @@ jobs:
           ICON_DEST="ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png"
           mkdir -p "$(dirname "$ICON_DEST")"
           if [ -f "public/icon.svg" ]; then
-            node -e "require('sharp')('public/icon.svg').resize(1024, 1024).flatten({ background: '#000000' }).png().toFile('$ICON_DEST')"
+            node -e "require('sharp')('public/icon.svg').resize(1024, 1024).flatten({ background: '#000000' }).png().toFile(process.argv[1])" "$ICON_DEST" || sips -z 1024 1024 "public/icon.png" --out "$ICON_DEST"
           elif [ -f "public/icon.png" ]; then
             sips -z 1024 1024 "public/icon.png" --out "$ICON_DEST"
           fi
@@ -102,9 +101,11 @@ jobs:
             PRODUCT_BUNDLE_IDENTIFIER="${{ steps.meta.outputs.bundle_id }}" \
             MARKETING_VERSION="${{ steps.meta.outputs.app_version }}" \
             CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGN_STYLE=Manual \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
             DEVELOPMENT_TEAM="" \
             clean build
 
@@ -190,7 +191,7 @@ jobs:
               downloadURL: process.env.DOWNLOAD_URL,
               size: Number(process.env.IPA_SIZE),
               sha256: process.env.IPA_SHA256,
-              minOSVersion: "13.0",
+              minOSVersion: "16.0",
             };
 
             const updated = {
