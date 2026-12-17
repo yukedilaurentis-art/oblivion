@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="128" fill="#000000"/>
+  
+  <!-- Soft blended color glows in background -->
+  <circle cx="160" cy="160" r="180" fill="#7c3aed" opacity="0.4" filter="blur(40px)" />
+  <circle cx="350" cy="350" r="160" fill="#2563eb" opacity="0.4" filter="blur(40px)" />
+  <circle cx="360" cy="150" r="130" fill="#06b6d4" opacity="0.3" filter="blur(35px)" />
+
+  <!-- Liquid glass container -->
+  <rect x="64" y="64" width="384" height="384" rx="96" fill="rgba(255, 255, 255, 0.06)" stroke="rgba(255, 255, 255, 0.18)" stroke-width="4" />
+  
+  <!-- Star + Player merged symbol -->
+  <g transform="translate(136, 136)">
+    <!-- Play shape with glass fill -->
+    <path d="M40 30 C40 16 56 8 68 16 L196 96 C208 104 208 120 196 128 L68 208 C56 216 40 208 40 194 Z" 
+          fill="rgba(255, 255, 255, 0.18)" 
+          stroke="rgba(255, 255, 255, 0.9)" 
+          stroke-width="8" 
+          stroke-linejoin="round"/>
+          
+    <!-- 4-point star central accent -->
+    <path d="M120 40 Q120 95 65 95 Q120 95 120 150 Q120 95 175 95 Q120 95 120 40 Z" 
+          fill="url(#star-grad)" 
+          stroke="rgba(255, 255, 255, 0.95)" 
+          stroke-width="4"/>
+  </g>
+
+  <defs>
+    <linearGradient id="star-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="50%" stop-color="#e9d5ff"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+  </defs>
+</svg>

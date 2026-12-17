@@ -1,0 +1,228 @@
+name: Build iOS IPA & Update AltStore Source
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'public/source.json'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build Unsigned IPA & Publish AltStore Source
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Read app metadata
+        id: meta
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const meta = JSON.parse(fs.readFileSync("metadata.json", "utf8"));
+            const appName = (meta.name || pkg.name || "Oblivion").trim();
+            const appSlug = appName.replace(/[^a-zA-Z0-9_-]+/g, "");
+            const bundleId = "com.app." + appName.toLowerCase().replace(/[^a-z0-9]+/g, "");
+            const out = [
+              `app_name=${appName}`,
+              `app_slug=${appSlug}`,
+              `app_version=${pkg.version || "1.0.0"}`,
+              `bundle_id=${bundleId}`,
+            ].join("\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, out + "\n");
+          '
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Initialize & sync Capacitor iOS
+        run: |
+          if [ ! -d "ios" ]; then
+            npx cap add ios
+          fi
+          npx cap sync ios
+
+      - name: Apply iOS AppIcon and Info.plist settings
+        run: |
+          ICON_DEST="ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png"
+          mkdir -p "$(dirname "$ICON_DEST")"
+          if [ -f "public/icon.svg" ]; then
+            node -e "require('sharp')('public/icon.svg').resize(1024, 1024).flatten({ background: '#000000' }).png().toFile('$ICON_DEST')"
+          elif [ -f "public/icon.png" ]; then
+            sips -z 1024 1024 "public/icon.png" --out "$ICON_DEST"
+          fi
+
+          PLIST="ios/App/App/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName '${{ steps.meta.outputs.app_name }}'" "$PLIST" || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string '${{ steps.meta.outputs.app_name }}'" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '${{ steps.meta.outputs.app_version }}'" "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion '${{ github.run_number }}'" "$PLIST" || true
+
+          /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
+
+          /usr/libexec/PlistBuddy -c "Delete :UIStatusBarStyle" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIStatusBarStyle string UIStatusBarStyleLightContent" "$PLIST"
+
+          /usr/libexec/PlistBuddy -c "Delete :ITSAppUsesNonExemptEncryption" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$PLIST"
+
+      - name: Build unsigned iOS app with Xcode
+        run: |
+          if [ -d "ios/App/App.xcworkspace" ]; then
+            TARGET_FLAG="-workspace ios/App/App.xcworkspace"
+          else
+            TARGET_FLAG="-project ios/App/App.xcodeproj"
+          fi
+
+          xcodebuild $TARGET_FLAG \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            PRODUCT_BUNDLE_IDENTIFIER="${{ steps.meta.outputs.bundle_id }}" \
+            MARKETING_VERSION="${{ steps.meta.outputs.app_version }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: Package IPA & compute metadata
+        id: ipa
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "No .app bundle found in Release-iphoneos!"
+            exit 1
+          fi
+
+          rm -rf Payload "${{ steps.meta.outputs.app_slug }}.ipa"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry "${{ steps.meta.outputs.app_slug }}.ipa" Payload
+
+          IPA_FILE="${{ steps.meta.outputs.app_slug }}.ipa"
+          IPA_SIZE=$(stat -f%z "$IPA_FILE")
+          IPA_SHA256=$(shasum -a 256 "$IPA_FILE" | awk '{print $1}')
+
+          echo "ipa_file=$IPA_FILE" >> "$GITHUB_OUTPUT"
+          echo "ipa_size=$IPA_SIZE" >> "$GITHUB_OUTPUT"
+          echo "ipa_sha256=$IPA_SHA256" >> "$GITHUB_OUTPUT"
+          echo "Built $IPA_FILE ($IPA_SIZE bytes, sha256: $IPA_SHA256)"
+
+      - name: Create GitHub Release with IPA
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.meta.outputs.app_version }}-build.${{ github.run_number }}"
+          IPA_FILE="${{ steps.ipa.outputs.ipa_file }}"
+
+          gh release create "$TAG" "$IPA_FILE" \
+            --title "${{ steps.meta.outputs.app_name }} v${{ steps.meta.outputs.app_version }} (Build ${{ github.run_number }})" \
+            --notes "Build iOS automático para instalação via AltStore.\n\n- **Arquivo:** \`$IPA_FILE\`\n- **Tamanho:** ${{ steps.ipa.outputs.ipa_size }} bytes\n- **SHA-256:** \`${{ steps.ipa.outputs.ipa_sha256 }}\`" \
+            --latest
+
+          DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${IPA_FILE}"
+          echo "download_url=$DOWNLOAD_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Update public/source.json & commit
+        env:
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          DOWNLOAD_URL: ${{ steps.release.outputs.download_url }}
+          IPA_SIZE: ${{ steps.ipa.outputs.ipa_size }}
+          IPA_SHA256: ${{ steps.ipa.outputs.ipa_sha256 }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "$BRANCH" || true
+
+          node -e '
+            const fs = require("fs");
+            const meta = JSON.parse(fs.readFileSync("metadata.json", "utf8"));
+            const branch = process.env.BRANCH || "main";
+            const repo = process.env.REPO;
+            const rawBase = `https://raw.githubusercontent.com/${repo}/${branch}/public`;
+            const sourceURL = `${rawBase}/source.json`;
+            const iconURL = `${rawBase}/icon.png`;
+
+            let source = {};
+            try {
+              source = JSON.parse(fs.readFileSync("public/source.json", "utf8"));
+            } catch {}
+
+            const existingApp = Array.isArray(source.apps) && source.apps[0] ? source.apps[0] : {};
+            const existingVersions = Array.isArray(existingApp.versions)
+              ? existingApp.versions.filter((v) => v && Number(v.size) > 0 && v.buildVersion !== String(process.env.BUILD_NUMBER))
+              : [];
+
+            const newVersion = {
+              version: process.env.APP_VERSION,
+              buildVersion: String(process.env.BUILD_NUMBER),
+              date: new Date().toISOString(),
+              localizedDescription: `Compilação automática iOS v${process.env.APP_VERSION} (Build ${process.env.BUILD_NUMBER}).`,
+              downloadURL: process.env.DOWNLOAD_URL,
+              size: Number(process.env.IPA_SIZE),
+              sha256: process.env.IPA_SHA256,
+              minOSVersion: "13.0",
+            };
+
+            const updated = {
+              name: process.env.APP_NAME,
+              identifier: `${process.env.BUNDLE_ID}.source`,
+              subtitle: existingApp.subtitle || "Música e áudio em segundo plano",
+              description: meta.description || source.description || "",
+              iconURL,
+              sourceURL,
+              apps: [
+                {
+                  name: process.env.APP_NAME,
+                  bundleIdentifier: process.env.BUNDLE_ID,
+                  developerName: process.env.APP_NAME,
+                  subtitle: existingApp.subtitle || "Música, vídeos e áudio em segundo plano",
+                  localizedDescription: meta.description || existingApp.localizedDescription || "",
+                  iconURL,
+                  tintColor: existingApp.tintColor || "#7C3AED",
+                  category: existingApp.category || "entertainment",
+                  screenshots: Array.isArray(existingApp.screenshots) ? existingApp.screenshots : [],
+                  versions: [newVersion, ...existingVersions].slice(0, 10),
+                  appPermissions: existingApp.appPermissions || {
+                    entitlements: [],
+                    privacy: {},
+                  },
+                },
+              ],
+            };
+
+            fs.writeFileSync("public/source.json", JSON.stringify(updated, null, 2) + "\n");
+          '
+
+          git add public/source.json
+          git commit -m "chore: update AltStore source.json for v${{ steps.meta.outputs.app_version }} (build ${{ github.run_number }}) [skip ci]"
+          git push origin "HEAD:${BRANCH}"

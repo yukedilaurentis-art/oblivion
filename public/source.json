@@ -1,0 +1,37 @@
+{
+  "name": "Oblivion",
+  "identifier": "com.app.oblivion.source",
+  "subtitle": "Música e áudio em segundo plano",
+  "description": "Aplicativo premium de música e áudio com design liquid glass, reprodução em segundo plano e recomendações personalizadas.",
+  "iconURL": "https://raw.githubusercontent.com/OWNER/REPO/main/public/icon.png",
+  "sourceURL": "https://raw.githubusercontent.com/OWNER/REPO/main/public/source.json",
+  "apps": [
+    {
+      "name": "Oblivion",
+      "bundleIdentifier": "com.app.oblivion",
+      "developerName": "Oblivion",
+      "subtitle": "Música, vídeos e áudio em segundo plano",
+      "localizedDescription": "Aplicativo premium de música e áudio com design liquid glass, reprodução em segundo plano e recomendações personalizadas.",
+      "iconURL": "https://raw.githubusercontent.com/OWNER/REPO/main/public/icon.png",
+      "tintColor": "#7C3AED",
+      "category": "entertainment",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "2.0.0",
+          "buildVersion": "1",
+          "date": "2026-12-16T00:00:00Z",
+          "localizedDescription": "Compilação inicial iOS gerada automaticamente via Capacitor.",
+          "downloadURL": "https://github.com/OWNER/REPO/releases/latest/download/Oblivion.ipa",
+          "size": 0,
+          "sha256": "",
+          "minOSVersion": "13.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ]
+}
