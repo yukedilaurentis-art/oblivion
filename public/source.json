@@ -1,7 +1,7 @@
 {
   "name": "Oblivion",
   "identifier": "com.app.oblivion.source",
-  "subtitle": "Música e áudio em segundo plano",
+  "subtitle": "Música, vídeos e áudio em segundo plano",
   "description": "Aplicativo premium de música e áudio com design liquid glass, reprodução em segundo plano e recomendações personalizadas.",
   "iconURL": "https://raw.githubusercontent.com/yukedilaurentis-art/oblivion/main/public/icon.png",
   "sourceURL": "https://raw.githubusercontent.com/yukedilaurentis-art/oblivion/main/public/source.json",
@@ -19,12 +19,12 @@
       "versions": [
         {
           "version": "2.0.0",
-          "buildVersion": "1",
-          "date": "2026-12-16T00:00:00Z",
-          "localizedDescription": "Compilação inicial iOS gerada automaticamente via Capacitor.",
-          "downloadURL": "https://github.com/yukedilaurentis-art/oblivion/releases/latest/download/Oblivion.ipa",
-          "size": 0,
-          "sha256": "",
+          "buildVersion": "3",
+          "date": "2026-12-20T06:33:53.046Z",
+          "localizedDescription": "Compilação automática iOS v2.0.0 (Build 3).",
+          "downloadURL": "https://github.com/yukedilaurentis-art/oblivion/releases/download/v2.0.0-build.3/Oblivion.ipa",
+          "size": 1887833,
+          "sha256": "f32155d7c89971bc628848483f1b83ecf049eedb43c5f3967fdc6ab2e3530f53",
           "minOSVersion": "16.0"
         }
       ],
