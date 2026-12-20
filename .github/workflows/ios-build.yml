@@ -1,0 +1,670 @@
+name: iOS Build & Release IPA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'GitHub Actions macOS runner'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-latest
+          - macos-15
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios:
+    name: Build, Validate & Release iOS IPA
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 40
+
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      COCOAPODS_DISABLE_STATS: "true"
+      KEYCHAIN_PATH: ${{ runner.temp }}/ios-build.keychain-db
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Show build environment and ensure CocoaPods
+        run: |
+          set -euo pipefail
+          uname -a
+          xcodebuild -version
+          node -v
+          npm -v
+          if ! command -v pod >/dev/null 2>&1 || ! pod --version >/dev/null 2>&1; then
+            echo "Installing CocoaPods via Homebrew..."
+            brew install cocoapods
+          fi
+          pod --version
+
+      - name: Read app metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            let meta = {};
+            try { meta = JSON.parse(fs.readFileSync("metadata.json", "utf8")); } catch {}
+            const capRaw = fs.readFileSync("capacitor.config.ts", "utf8");
+            const appIdMatch = capRaw.match(/appId\s*:\s*[\x27"]([^\x27"]+)[\x27"]/);
+            const appNameMatch = capRaw.match(/appName\s*:\s*[\x27"]([^\x27"]+)[\x27"]/);
+            const webDirMatch = capRaw.match(/webDir\s*:\s*[\x27"]([^\x27"]+)[\x27"]/);
+
+            const appName = (appNameMatch?.[1] || meta.name || "Oblivion").trim();
+            const appSlug = appName.replace(/[^a-zA-Z0-9_-]+/g, "") || "Oblivion";
+            const bundleId = (appIdMatch?.[1] || "com.app.oblivion").trim();
+            const webDir = (webDirMatch?.[1] || "dist").trim();
+            const appVersion = (pkg.version || "1.0.0").trim();
+
+            const lines = [
+              `app_name=${appName}`,
+              `app_slug=${appSlug}`,
+              `bundle_id=${bundleId}`,
+              `web_dir=${webDir}`,
+              `app_version=${appVersion}`,
+            ];
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n");
+            console.log(lines.join("\n"));
+          '
+
+      - name: Detect code signing secrets
+        id: signing
+        env:
+          IOS_BUILD_CERTIFICATE_BASE64: ${{ secrets.IOS_BUILD_CERTIFICATE_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          IOS_DEVELOPMENT_TEAM: ${{ secrets.IOS_DEVELOPMENT_TEAM }}
+          IOS_EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${IOS_BUILD_CERTIFICATE_BASE64}" ] && \
+             [ -n "${IOS_P12_PASSWORD}" ] && \
+             [ -n "${IOS_PROVISION_PROFILE_BASE64}" ] && \
+             [ -n "${IOS_DEVELOPMENT_TEAM}" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "export_method=${IOS_EXPORT_METHOD:-ad-hoc}" >> "$GITHUB_OUTPUT"
+            echo "ipa_file=${{ steps.meta.outputs.app_slug }}.ipa" >> "$GITHUB_OUTPUT"
+            echo "Signing credentials detected: building SIGNED IPA."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "export_method=none" >> "$GITHUB_OUTPUT"
+            echo "ipa_file=${{ steps.meta.outputs.app_slug }}-unsigned.ipa" >> "$GITHUB_OUTPUT"
+            echo "Signing credentials not configured: building UNSIGNED IPA."
+          fi
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          rm -rf node_modules package-lock.json
+          npm install --legacy-peer-deps --include=optional
+          if ! node -e "require('rollup')" >/dev/null 2>&1; then
+            ROLLUP_VER=$(node -p "require('./node_modules/rollup/package.json').version")
+            ARCH=$(uname -m)
+            if [ "$ARCH" = "arm64" ]; then
+              PKG="@rollup/rollup-darwin-arm64@${ROLLUP_VER}"
+            else
+              PKG="@rollup/rollup-darwin-x64@${ROLLUP_VER}"
+            fi
+            echo "Installing missing native Rollup binary: ${PKG}"
+            npm install --no-save --legacy-peer-deps "$PKG"
+            node -e "require('rollup')"
+          fi
+
+      - name: Build web application
+        run: npm run build
+
+      - name: Ensure iOS platform exists
+        run: |
+          set -euo pipefail
+          if [ ! -d "ios" ]; then
+            npx cap add ios
+          fi
+
+      - name: Patch ios/App/Podfile idempotently
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          podfile = pathlib.Path("ios/App/Podfile")
+          if not podfile.exists():
+              raise SystemExit("ERROR: ios/App/Podfile not found")
+
+          text = podfile.read_text(encoding="utf-8")
+
+          if re.search(r'^\s*#?\s*platform\s+:ios\s*,.*$', text, flags=re.MULTILINE):
+              text = re.sub(
+                  r'^\s*#?\s*platform\s+:ios\s*,.*$',
+                  "platform :ios, '15.0'",
+                  text,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+          else:
+              text = "platform :ios, '15.0'\n" + text
+
+          marker = "# BEGIN_OBLIVION_IOS_PATCH"
+          end_marker = "# END_OBLIVION_IOS_PATCH"
+          snippet = f"""  {marker}
+            installer.pods_project.targets.each do |target|
+              target.build_configurations.each do |config|
+                config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+                config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+                config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+                config.build_settings['EXPANDED_CODE_SIGN_IDENTITY'] = ''
+                config.build_settings['CODE_SIGN_IDENTITY'] = ''
+                config.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
+              end
+            end
+            if installer.respond_to?(:generated_projects)
+              installer.generated_projects.each do |project|
+                project.build_configurations.each do |config|
+                  config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+                  config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+                  config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+                  config.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
+                end
+                project.targets.each do |target|
+                  target.build_configurations.each do |config|
+                    config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+                    config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+                    config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+                    config.build_settings['EXPANDED_CODE_SIGN_IDENTITY'] = ''
+                    config.build_settings['CODE_SIGN_IDENTITY'] = ''
+                    config.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
+                  end
+                end
+              end
+            end
+            {end_marker}"""
+
+          text = re.sub(
+              rf'\s*{re.escape(marker)}.*?{re.escape(end_marker)}\n?',
+              '\n',
+              text,
+              flags=re.DOTALL,
+          )
+
+          match = re.search(r'^\s*post_install\s+do\s+\|installer\|\s*$', text, flags=re.MULTILINE)
+          if match:
+              insert_at = match.end()
+              text = text[:insert_at] + "\n" + snippet + "\n" + text[insert_at:]
+          else:
+              text = text.rstrip() + "\n\npost_install do |installer|\n" + snippet + "\nend\n"
+
+          podfile.write_text(text, encoding="utf-8")
+          print("OK: Podfile patched idempotently (iOS 15.0 + single post_install)")
+          PY
+
+      - name: Sync Capacitor iOS
+        run: |
+          if ! npx cap sync ios; then
+            echo "Initial cap sync failed; updating CocoaPods specs and retrying..."
+            (cd ios/App && pod repo update && pod install --repo-update)
+            npx cap sync ios
+          fi
+
+      - name: Validate embedded web bundle and Capacitor config
+        run: |
+          set -euo pipefail
+          test -s ios/App/App/public/index.html
+          test -f ios/App/App/capacitor.config.json
+          python3 - <<'PY'
+          import json
+          import pathlib
+
+          cfg = json.loads(pathlib.Path("ios/App/App/capacitor.config.json").read_text(encoding="utf-8"))
+          if (cfg.get("server") or {}).get("url"):
+              raise SystemExit(f"ERROR: Forbidden remote server.url found: {cfg['server']['url']}")
+          print("OK: Embedded web bundle and capacitor.config.json validated.")
+          PY
+
+      - name: Configure Info.plist, AppIcon, LaunchScreen & AppDelegate
+        env:
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          PLIST="ios/App/App/Info.plist"
+          set_str() {
+            /usr/libexec/PlistBuddy -c "Delete :$1" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :$1 string $2" "$PLIST"
+          }
+          set_bool() {
+            /usr/libexec/PlistBuddy -c "Delete :$1" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :$1 bool $2" "$PLIST"
+          }
+
+          set_str "CFBundleDisplayName" "$APP_NAME"
+          set_str "CFBundleName" "$APP_NAME"
+          set_str "CFBundleIdentifier" "$BUNDLE_ID"
+          set_str "CFBundleShortVersionString" "$APP_VERSION"
+          set_str "CFBundleVersion" "$BUILD_NUMBER"
+
+          /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
+
+          set_str "NSCameraUsageDescription" "Este app pode usar a camera para recursos visuais ou captura de imagem escolhida pelo usuario."
+          set_str "NSPhotoLibraryUsageDescription" "Este app acessa sua galeria apenas para selecionar imagens de perfil ou capas de playlist."
+          set_str "NSPhotoLibraryAddUsageDescription" "Este app pode salvar imagens escolhidas por voce na sua galeria."
+          set_bool "UIViewControllerBasedStatusBarAppearance" "true"
+          set_bool "ITSAppUsesNonExemptEncryption" "false"
+          plutil -lint "$PLIST"
+
+          if [ -f "public/icon.png" ]; then
+            ICON_DIR="ios/App/App/Assets.xcassets/AppIcon.appiconset"
+            mkdir -p "$ICON_DIR"
+            rm -f "$ICON_DIR"/*.png
+            sips -s format png -z 1024 1024 "public/icon.png" --out "$ICON_DIR/AppIcon-512@2x.png"
+            cat > "$ICON_DIR/Contents.json" <<'JSON'
+          {
+            "images": [
+              {
+                "filename": "AppIcon-512@2x.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": {
+              "author": "xcode",
+              "version": 1
+            }
+          }
+          JSON
+          fi
+
+          mkdir -p "ios/App/App/Base.lproj"
+          cat > "ios/App/App/Base.lproj/LaunchScreen.storyboard" <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="22505" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="01J-lp-oVM">
+              <device id="retina6_12" orientation="portrait" appearance="dark"/>
+              <dependencies>
+                  <deployment identifier="iOS"/>
+                  <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="22504"/>
+                  <capability name="Safe area layout guides" minToolsVersion="9.0"/>
+                  <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
+              </dependencies>
+              <scenes>
+                  <scene sceneID="EHf-IW-A2E">
+                      <objects>
+                          <viewController id="01J-lp-oVM" sceneMemberID="viewController">
+                              <view key="view" contentMode="scaleToFill" id="Ze5-6b-2t3">
+                                  <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                                  <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                  <viewLayoutGuide key="safeArea" id="6Tk-OE-BBY"/>
+                                  <color key="backgroundColor" red="0.0" green="0.0" blue="0.0" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                              </view>
+                          </viewController>
+                          <placeholder placeholderIdentifier="IBFirstResponder" id="iYj-Kq-Ea1" userLabel="First Responder" sceneMemberID="firstResponder"/>
+                      </objects>
+                  </scene>
+              </scenes>
+          </document>
+          XML
+
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          app_del = pathlib.Path("ios/App/App/AppDelegate.swift")
+          if app_del.exists():
+              text = app_del.read_text(encoding="utf-8")
+              if "import AVFoundation" not in text:
+                  text = text.replace("import UIKit", "import UIKit\nimport AVFoundation", 1) if "import UIKit" in text else "import AVFoundation\n" + text
+              marker = "// OBLIVION_AUDIO_SESSION_CONFIG"
+              if marker not in text:
+                  helper = f"""
+              {marker}
+              private func configureBackgroundAudioSession() {{
+                  do {{
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+                      try session.setActive(true)
+                  }} catch {{
+                      print("Failed to configure AVAudioSession:", error)
+                  }}
+              }}
+          """
+                  last_brace = text.rfind("}")
+                  if last_brace == -1:
+                      raise SystemExit("ERROR: Closing brace missing in AppDelegate.swift")
+                  text = text[:last_brace] + helper + "\n" + text[last_brace:]
+
+              call_line = "        configureBackgroundAudioSession()"
+              for pattern in [
+                  r'(func\s+application\s*\([^)]*didFinishLaunchingWithOptions[^)]*\)\s*->\s*Bool\s*\{)',
+                  r'(func\s+applicationDidBecomeActive\s*\([^)]*\)\s*\{)',
+              ]:
+                  m = re.search(pattern, text)
+                  if m and "configureBackgroundAudioSession()" not in text[m.end():m.end() + 120]:
+                      text = text[:m.end()] + "\n" + call_line + text[m.end():]
+              app_del.write_text(text, encoding="utf-8")
+
+          pbx = pathlib.Path("ios/App/App.xcodeproj/project.pbxproj")
+          if pbx.exists():
+              bundle_id = os.environ["BUNDLE_ID"]
+              app_name = os.environ["APP_NAME"]
+              text = pbx.read_text(encoding="utf-8")
+              text = re.sub(r'PRODUCT_BUNDLE_IDENTIFIER\s*=\s*[^;]+;', f'PRODUCT_BUNDLE_IDENTIFIER = {bundle_id};', text)
+              text = re.sub(r'PRODUCT_NAME\s*=\s*[^;]+;', f'PRODUCT_NAME = "{app_name}";', text)
+              text = re.sub(r'IPHONEOS_DEPLOYMENT_TARGET\s*=\s*[^;]+;', 'IPHONEOS_DEPLOYMENT_TARGET = 15.0;', text)
+              if 'ENABLE_USER_SCRIPT_SANDBOXING' in text:
+                  text = re.sub(r'ENABLE_USER_SCRIPT_SANDBOXING\s*=\s*[^;]+;', 'ENABLE_USER_SCRIPT_SANDBOXING = NO;', text)
+              else:
+                  text = re.sub(r'(IPHONEOS_DEPLOYMENT_TARGET\s*=\s*15\.0;)', r'\1\n\t\t\t\tENABLE_USER_SCRIPT_SANDBOXING = NO;', text)
+              pbx.write_text(text, encoding="utf-8")
+          PY
+          xcrun swiftc -parse ios/App/App/AppDelegate.swift
+
+      - name: Import signing certificate & provisioning profile (if secrets provided)
+        id: import_signing
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          IOS_BUILD_CERTIFICATE_BASE64: ${{ secrets.IOS_BUILD_CERTIFICATE_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          IOS_KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          CERT_PATH="${RUNNER_TEMP}/build_certificate.p12"
+          PROFILE_PATH="${RUNNER_TEMP}/build_profile.mobileprovision"
+          KC_PASS="${IOS_KEYCHAIN_PASSWORD:-$(openssl rand -base64 24)}"
+
+          echo -n "$IOS_BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT_PATH"
+          echo -n "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode -o "$PROFILE_PATH"
+
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$IOS_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+
+          PROFILE_PLIST="${RUNNER_TEMP}/profile.plist"
+          security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$PROFILE_PLIST")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$PROFILE_PLIST")
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+          echo "profile_uuid=$PROFILE_UUID" >> "$GITHUB_OUTPUT"
+          echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
+          echo "Imported provisioning profile: ${PROFILE_NAME} (${PROFILE_UUID})"
+
+      - name: Detect Xcode workspace/project and scheme
+        id: xcode_target
+        run: |
+          set -euo pipefail
+          if [ -d "ios/App/App.xcworkspace" ]; then
+            TARGET_FLAG="-workspace"
+            TARGET_PATH="ios/App/App.xcworkspace"
+          elif [ -d "ios/App/App.xcodeproj" ]; then
+            TARGET_FLAG="-project"
+            TARGET_PATH="ios/App/App.xcodeproj"
+          else
+            echo "ERROR: Neither ios/App/App.xcworkspace nor ios/App/App.xcodeproj found."
+            exit 1
+          fi
+
+          LIST_OUT=$(xcodebuild -list "$TARGET_FLAG" "$TARGET_PATH")
+          echo "$LIST_OUT"
+          SCHEME=$(printf '%s\n' "$LIST_OUT" | awk '/Schemes:/{flag=1; next} flag && NF{gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}')
+          if printf '%s\n' "$LIST_OUT" | grep -Eq '^[[:space:]]*App[[:space:]]*$'; then
+            SCHEME="App"
+          fi
+          if [ -z "${SCHEME:-}" ]; then
+            echo "ERROR: Could not detect Xcode scheme."
+            exit 1
+          fi
+
+          echo "target_flag=$TARGET_FLAG" >> "$GITHUB_OUTPUT"
+          echo "target_path=$TARGET_PATH" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+          echo "Detected: $TARGET_FLAG $TARGET_PATH | scheme=$SCHEME"
+
+      - name: Build signed iOS IPA (xcodebuild archive + exportArchive)
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          IOS_DEVELOPMENT_TEAM: ${{ secrets.IOS_DEVELOPMENT_TEAM }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
+          EXPORT_METHOD: ${{ steps.signing.outputs.export_method }}
+          PROFILE_NAME: ${{ steps.import_signing.outputs.profile_name }}
+          IPA_FILE: ${{ steps.signing.outputs.ipa_file }}
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="build/ios/app.xcarchive"
+          EXPORT_DIR="build/export"
+          EXPORT_PLIST="build/ExportOptions.plist"
+          rm -rf build/ios "$EXPORT_DIR" "$EXPORT_PLIST" "$IPA_FILE"
+          mkdir -p build/ios "$EXPORT_DIR"
+
+          cat > "$EXPORT_PLIST" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>${IOS_DEVELOPMENT_TEAM}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key>
+              <string>${PROFILE_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+
+          xcodebuild \
+            "${{ steps.xcode_target.outputs.target_flag }}" "${{ steps.xcode_target.outputs.target_path }}" \
+            -scheme "${{ steps.xcode_target.outputs.scheme }}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="$IOS_DEVELOPMENT_TEAM" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            clean archive
+
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -exportPath "$EXPORT_DIR"
+
+          EXPORTED_IPA=$(find "$EXPORT_DIR" -maxdepth 2 -name "*.ipa" | head -n 1 || true)
+          if [ -z "$EXPORTED_IPA" ] || [ ! -s "$EXPORTED_IPA" ]; then
+            echo "ERROR: Signed IPA not produced by exportArchive"
+            exit 1
+          fi
+          cp "$EXPORTED_IPA" "$IPA_FILE"
+          rm -rf build/ios "$EXPORT_DIR" "$EXPORT_PLIST"
+
+      - name: Build unsigned iOS app with xcodebuild
+        if: steps.signing.outputs.signed != 'true'
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            "${{ steps.xcode_target.outputs.target_flag }}" "${{ steps.xcode_target.outputs.target_path }}" \
+            -scheme "${{ steps.xcode_target.outputs.scheme }}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/ios \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            clean build
+
+      - name: Package unsigned .app into IPA (Payload/App.app)
+        if: steps.signing.outputs.signed != 'true'
+        env:
+          APP_SLUG: ${{ steps.meta.outputs.app_slug }}
+          IPA_FILE: ${{ steps.signing.outputs.ipa_file }}
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find build/ios/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1 || true)
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Compiled .app not found in build/ios/Build/Products/Release-iphoneos"
+            ls -la build/ios/Build/Products/Release-iphoneos || true
+            exit 1
+          fi
+
+          rm -rf Payload "$IPA_FILE"
+          mkdir -p Payload
+          cp -R "$APP_PATH" "Payload/${APP_SLUG}.app"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$IPA_FILE"
+          rm -rf Payload
+          ls -lh "$IPA_FILE"
+
+      - name: Validate generated IPA and Bundle Identifier
+        id: ipa
+        env:
+          EXPECTED_BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
+          IPA_FILE: ${{ steps.signing.outputs.ipa_file }}
+        run: |
+          set -euo pipefail
+          test -s "$IPA_FILE"
+          unzip -t "$IPA_FILE"
+          unzip -l "$IPA_FILE"
+
+          TMP_CHECK=$(mktemp -d)
+          trap 'rm -rf "$TMP_CHECK"' EXIT
+          unzip -q "$IPA_FILE" "Payload/*.app/Info.plist" -d "$TMP_CHECK"
+
+          INFO_PLIST=$(find "$TMP_CHECK/Payload" -maxdepth 2 -name "Info.plist" | head -n 1 || true)
+          if [ -z "$INFO_PLIST" ] || [ ! -f "$INFO_PLIST" ]; then
+            echo "ERROR: Payload/*.app/Info.plist not found inside $IPA_FILE"
+            exit 1
+          fi
+
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$INFO_PLIST")
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$INFO_PLIST")
+          echo "Found CFBundleIdentifier: $BUNDLE_ID"
+          echo "Found CFBundleExecutable: $EXEC_NAME"
+
+          if [ "$BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" ]; then
+            echo "ERROR: Bundle ID mismatch (expected '$EXPECTED_BUNDLE_ID', got '$BUNDLE_ID')"
+            exit 1
+          fi
+
+          # Confirm executable and embedded index.html are listed in the archive
+          if ! unzip -Z1 "$IPA_FILE" | grep -Eq "^Payload/[^/]+\.app/${EXEC_NAME}$"; then
+            echo "ERROR: Executable '${EXEC_NAME}' missing inside Payload/*.app/"
+            exit 1
+          fi
+          if ! unzip -Z1 "$IPA_FILE" | grep -Eq "^Payload/[^/]+\.app/public/index\.html$"; then
+            echo "ERROR: Embedded public/index.html missing inside Payload/*.app/"
+            exit 1
+          fi
+
+          IPA_SIZE=$(stat -f%z "$IPA_FILE")
+          IPA_SHA256=$(shasum -a 256 "$IPA_FILE" | awk '{print $1}')
+          echo "ipa_file=$IPA_FILE" >> "$GITHUB_OUTPUT"
+          echo "ipa_size=$IPA_SIZE" >> "$GITHUB_OUTPUT"
+          echo "ipa_sha256=$IPA_SHA256" >> "$GITHUB_OUTPUT"
+          echo "OK: Validated $IPA_FILE ($IPA_SIZE bytes, SHA-256: $IPA_SHA256)"
+
+      - name: Cleanup temporary keychain and provisioning profile
+        if: always() && steps.signing.outputs.signed == 'true'
+        run: |
+          rm -f "$KEYCHAIN_PATH" "${RUNNER_TEMP}/build_certificate.p12" "${RUNNER_TEMP}/build_profile.mobileprovision" "${RUNNER_TEMP}/profile.plist"
+          if [ -n "${{ steps.import_signing.outputs.profile_uuid }}" ]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${{ steps.import_signing.outputs.profile_uuid }}.mobileprovision"
+          fi
+
+      - name: Prepare GitHub Release metadata
+        id: release_meta
+        env:
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          IPA_FILE: ${{ steps.ipa.outputs.ipa_file }}
+          IPA_SIZE: ${{ steps.ipa.outputs.ipa_size }}
+          IPA_SHA256: ${{ steps.ipa.outputs.ipa_sha256 }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          TAG="v${APP_VERSION}-ios.${RUN_NUM}"
+          if [ "$SIGNED" = "true" ]; then
+            SIGN_LABEL="Assinado (Signed)"
+            SIGN_NOTE="Assinado com certificado e provisioning profile configurados nos GitHub Secrets."
+          else
+            SIGN_LABEL="Sem Assinatura (Unsigned)"
+            SIGN_NOTE="Gerado sem assinatura (nenhum certificado configurado em GitHub Secrets). Para instalar no iPhone, assine localmente via AltStore Classic, SideStore, Sideloadly ou TrollStore."
+          fi
+
+          NAME="${APP_NAME} v${APP_VERSION} (iOS Build #${RUN_NUM} - ${SIGN_LABEL})"
+          cat > release_notes.md <<EOF
+          ## ${APP_NAME} — iOS IPA (${SIGN_LABEL})
+
+          - **Arquivo:** \`${IPA_FILE}\`
+          - **Versão:** \`${APP_VERSION}\` (Build \`${RUN_NUM}\`)
+          - **Bundle ID:** \`${BUNDLE_ID}\`
+          - **Tamanho:** ${IPA_SIZE} bytes
+          - **SHA-256:** \`${IPA_SHA256}\`
+
+          ### Assinatura
+          ${SIGN_NOTE}
+          EOF
+
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload IPA as GitHub Actions Artifact (secondary)
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.ipa.outputs.ipa_file }}
+          path: ${{ steps.ipa.outputs.ipa_file }}
+          if-no-files-found: error
+
+      - name: Publish individual IPA to GitHub Release (/releases/latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ github.token }}
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          name: ${{ steps.release_meta.outputs.release_name }}
+          body_path: release_notes.md
+          files: ${{ steps.ipa.outputs.ipa_file }}
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          make_latest: "true"

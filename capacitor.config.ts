@@ -1,4 +1,6 @@
-const config = {
+import type { CapacitorConfig } from '@capacitor/cli';
+
+const config: CapacitorConfig = {
   appId: 'com.app.oblivion',
   appName: 'Oblivion',
   webDir: 'dist',
