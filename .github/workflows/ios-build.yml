@@ -335,35 +335,296 @@ jobs:
           app_del = pathlib.Path("ios/App/App/AppDelegate.swift")
           if app_del.exists():
               text = app_del.read_text(encoding="utf-8")
-              if "import AVFoundation" not in text:
-                  text = text.replace("import UIKit", "import UIKit\nimport AVFoundation", 1) if "import UIKit" in text else "import AVFoundation\n" + text
+              for imp in ["import AVFoundation", "import WebKit", "import Capacitor"]:
+                  if imp not in text:
+                      if "import UIKit" in text:
+                          text = text.replace("import UIKit", f"import UIKit\n{imp}", 1)
+                      else:
+                          text = f"{imp}\n" + text
+
+              # Remove previous Oblivion patch if re-running
+              text = re.sub(
+                  r'\n?\s*// BEGIN_OBLIVION_NATIVE_PLAYER.*?// END_OBLIVION_NATIVE_PLAYER\n?',
+                  '\n',
+                  text,
+                  flags=re.DOTALL,
+              )
+
               marker = "// OBLIVION_AUDIO_SESSION_CONFIG"
               if marker not in text:
-                  helper = f"""
-              {marker}
-              private func configureBackgroundAudioSession() {{
-                  do {{
+                  helper = """
+              // OBLIVION_AUDIO_SESSION_CONFIG
+              private func configureBackgroundAudioSession() {
+                  do {
                       let session = AVAudioSession.sharedInstance()
                       try session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
                       try session.setActive(true)
-                  }} catch {{
+                  } catch {
                       print("Failed to configure AVAudioSession:", error)
-                  }}
-              }}
+                  }
+              }
           """
                   last_brace = text.rfind("}")
                   if last_brace == -1:
                       raise SystemExit("ERROR: Closing brace missing in AppDelegate.swift")
                   text = text[:last_brace] + helper + "\n" + text[last_brace:]
 
-              call_line = "        configureBackgroundAudioSession()"
+              call_audio = "        configureBackgroundAudioSession()"
+              call_attach = "        DispatchQueue.main.async { OblivionNativePlayer.shared.attach(to: self.window?.rootViewController) }"
               for pattern in [
                   r'(func\s+application\s*\([^)]*didFinishLaunchingWithOptions[^)]*\)\s*->\s*Bool\s*\{)',
                   r'(func\s+applicationDidBecomeActive\s*\([^)]*\)\s*\{)',
               ]:
                   m = re.search(pattern, text)
-                  if m and "configureBackgroundAudioSession()" not in text[m.end():m.end() + 120]:
-                      text = text[:m.end()] + "\n" + call_line + text[m.end():]
+                  if m:
+                      window_after = text[m.end():m.end() + 260]
+                      insert_lines = []
+                      if "configureBackgroundAudioSession()" not in window_after:
+                          insert_lines.append(call_audio)
+                      if "OblivionNativePlayer.shared.attach" not in window_after:
+                          insert_lines.append(call_attach)
+                      if insert_lines:
+                          text = text[:m.end()] + "\n" + "\n".join(insert_lines) + text[m.end():]
+
+              native_player_swift = r'''
+          // BEGIN_OBLIVION_NATIVE_PLAYER
+          final class OblivionNativePlayer: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+              static let shared = OblivionNativePlayer()
+
+              private weak var bridgeWebView: WKWebView?
+              private var playerWebView: WKWebView?
+              private var isAttached = false
+              private var isHtmlReady = false
+              private var pendingScripts: [String] = []
+
+              func attach(to viewController: UIViewController?) {
+                  let resolvedVC = (viewController as? CAPBridgeViewController)
+                      ?? (viewController as? UINavigationController)?.viewControllers.first as? CAPBridgeViewController
+                  guard !isAttached,
+                        let capVC = resolvedVC,
+                        let mainWebView = capVC.webView else {
+                      return
+                  }
+                  isAttached = true
+                  bridgeWebView = mainWebView
+
+                  mainWebView.configuration.userContentController.removeScriptMessageHandler(forName: "oblivionPlayer")
+                  mainWebView.configuration.userContentController.add(self, name: "oblivionPlayer")
+                  mainWebView.evaluateJavaScript("window.dispatchEvent(new Event('oblivion-native-ready'));", completionHandler: nil)
+
+                  let config = WKWebViewConfiguration()
+                  config.allowsInlineMediaPlayback = true
+                  config.mediaTypesRequiringUserActionForPlayback = []
+                  config.userContentController.add(self, name: "oblivionPlayerEvent")
+
+                  let pwv = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 200), configuration: config)
+                  pwv.alpha = 0.01
+                  pwv.isUserInteractionEnabled = false
+                  pwv.scrollView.isScrollEnabled = false
+                  pwv.backgroundColor = .black
+                  pwv.isOpaque = false
+                  pwv.navigationDelegate = self
+
+                  capVC.view.insertSubview(pwv, at: 0)
+                  playerWebView = pwv
+
+                  let html = """
+          <!doctype html>
+          <html>
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <meta name="referrer" content="strict-origin-when-cross-origin">
+          <style>html,body,#player{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}</style>
+          </head>
+          <body>
+          <div id="player"></div>
+          <script>
+            var ytPlayer = null;
+            var apiReady = false;
+            var pendingVideoId = null;
+            var timer = null;
+
+            function emit(payload) {
+              try {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.oblivionPlayerEvent) {
+                  window.webkit.messageHandlers.oblivionPlayerEvent.postMessage(payload);
+                }
+              } catch (e) {}
+            }
+
+            function startTimer() {
+              if (timer) return;
+              timer = setInterval(function() {
+                try {
+                  if (ytPlayer && typeof ytPlayer.getCurrentTime === 'function') {
+                    var t = ytPlayer.getCurrentTime() || 0;
+                    var d = ytPlayer.getDuration() || 0;
+                    emit({ type: 'time', currentTime: t, duration: d });
+                  }
+                } catch (e) {}
+              }, 400);
+            }
+
+            function stopTimer() {
+              if (timer) {
+                clearInterval(timer);
+                timer = null;
+              }
+            }
+
+            function onYouTubeIframeAPIReady() {
+              apiReady = true;
+              emit({ type: 'apiReady' });
+              if (pendingVideoId) {
+                var id = pendingVideoId;
+                pendingVideoId = null;
+                window.__oblivionLoad(id);
+              }
+            }
+
+            window.__oblivionLoad = function(videoId) {
+              if (!videoId) return;
+              if (!apiReady) {
+                pendingVideoId = videoId;
+                return;
+              }
+              try {
+                if (!ytPlayer) {
+                  ytPlayer = new YT.Player('player', {
+                    width: '320',
+                    height: '200',
+                    host: 'https://www.youtube.com',
+                    videoId: videoId,
+                    playerVars: {
+                      autoplay: 1,
+                      playsinline: 1,
+                      controls: 0,
+                      disablekb: 1,
+                      fs: 0,
+                      rel: 0,
+                      iv_load_policy: 3,
+                      origin: 'https://com.app.oblivion'
+                    },
+                    events: {
+                      onReady: function(ev) {
+                        emit({ type: 'ready' });
+                        try { ev.target.playVideo(); } catch (e) {}
+                        startTimer();
+                      },
+                      onStateChange: function(ev) {
+                        emit({ type: 'state', state: ev.data });
+                        if (ev.data === 1) startTimer();
+                        if (ev.data === 0 || ev.data === 2) stopTimer();
+                      },
+                      onError: function(ev) {
+                        emit({ type: 'error', code: ev.data });
+                      }
+                    }
+                  });
+                } else {
+                  ytPlayer.loadVideoById(videoId);
+                  ytPlayer.playVideo();
+                  startTimer();
+                }
+              } catch (e) {
+                emit({ type: 'error', code: -1 });
+              }
+            };
+
+            window.__oblivionPlay = function() {
+              try { if (ytPlayer) { ytPlayer.playVideo(); startTimer(); } } catch (e) {}
+            };
+            window.__oblivionPause = function() {
+              try { if (ytPlayer) { ytPlayer.pauseVideo(); stopTimer(); } } catch (e) {}
+            };
+            window.__oblivionSeek = function(sec) {
+              try { if (ytPlayer) ytPlayer.seekTo(sec, true); } catch (e) {}
+            };
+            window.__oblivionVolume = function(vol) {
+              try { if (ytPlayer) ytPlayer.setVolume(vol); } catch (e) {}
+            };
+            window.__oblivionMute = function() {
+              try { if (ytPlayer) ytPlayer.mute(); } catch (e) {}
+            };
+            window.__oblivionUnmute = function() {
+              try { if (ytPlayer) ytPlayer.unMute(); } catch (e) {}
+            };
+            window.__oblivionRate = function(rate) {
+              try { if (ytPlayer) ytPlayer.setPlaybackRate(rate); } catch (e) {}
+            };
+          </script>
+          <script src="https://www.youtube.com/iframe_api"></script>
+          </body>
+          </html>
+          """
+                  pwv.loadHTMLString(html, baseURL: URL(string: "https://com.app.oblivion")!)
+              }
+
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                  isHtmlReady = true
+                  let scripts = pendingScripts
+                  pendingScripts.removeAll()
+                  for js in scripts {
+                      webView.evaluateJavaScript(js, completionHandler: nil)
+                  }
+              }
+
+              private func runPlayerJS(_ js: String) {
+                  DispatchQueue.main.async {
+                      guard let pwv = self.playerWebView, self.isHtmlReady else {
+                          self.pendingScripts.append(js)
+                          return
+                      }
+                      pwv.evaluateJavaScript(js, completionHandler: nil)
+                  }
+              }
+
+              func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+                  if message.name == "oblivionPlayer" {
+                      guard let dict = message.body as? [String: Any],
+                            let cmd = dict["cmd"] as? String else { return }
+                      switch cmd {
+                      case "load":
+                          if let rawId = dict["videoId"] as? String {
+                              let safeId = rawId.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+                              runPlayerJS("window.__oblivionLoad('\(safeId)');")
+                          }
+                      case "play":
+                          runPlayerJS("window.__oblivionPlay();")
+                      case "pause":
+                          runPlayerJS("window.__oblivionPause();")
+                      case "seek":
+                          let sec = (dict["seconds"] as? Double) ?? Double((dict["seconds"] as? Int) ?? 0)
+                          runPlayerJS("window.__oblivionSeek(\(sec));")
+                      case "volume":
+                          let vol = (dict["volume"] as? Double) ?? Double((dict["volume"] as? Int) ?? 100)
+                          runPlayerJS("window.__oblivionVolume(\(vol));")
+                      case "mute":
+                          runPlayerJS("window.__oblivionMute();")
+                      case "unmute":
+                          runPlayerJS("window.__oblivionUnmute();")
+                      case "rate":
+                          let rate = (dict["rate"] as? Double) ?? 1.0
+                          runPlayerJS("window.__oblivionRate(\(rate));")
+                      default:
+                          break
+                      }
+                  } else if message.name == "oblivionPlayerEvent" {
+                      guard let data = try? JSONSerialization.data(withJSONObject: message.body, options: []),
+                            let jsonStr = String(data: data, encoding: .utf8) else { return }
+                      DispatchQueue.main.async {
+                          self.bridgeWebView?.evaluateJavaScript(
+                              "window.dispatchEvent(new CustomEvent('oblivion-player-event',{detail:\(jsonStr)}));",
+                              completionHandler: nil
+                          )
+                      }
+                  }
+              }
+          }
+          // END_OBLIVION_NATIVE_PLAYER
+          '''
+              text = text.rstrip() + "\n" + native_player_swift + "\n"
               app_del.write_text(text, encoding="utf-8")
 
           pbx = pathlib.Path("ios/App/App.xcodeproj/project.pbxproj")
