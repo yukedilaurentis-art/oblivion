@@ -335,7 +335,7 @@ jobs:
           app_del = pathlib.Path("ios/App/App/AppDelegate.swift")
           if app_del.exists():
               text = app_del.read_text(encoding="utf-8")
-              for imp in ["import AVFoundation", "import WebKit", "import Capacitor"]:
+              for imp in ["import AVFoundation", "import WebKit", "import MediaPlayer", "import Capacitor"]:
                   if imp not in text:
                       if "import UIKit" in text:
                           text = text.replace("import UIKit", f"import UIKit\n{imp}", 1)
@@ -386,16 +386,41 @@ jobs:
                       if insert_lines:
                           text = text[:m.end()] + "\n" + "\n".join(insert_lines) + text[m.end():]
 
+              call_bg = "        OblivionNativePlayer.shared.handleEnterBackground()"
+              for pattern in [
+                  r'(func\s+applicationWillResignActive\s*\([^)]*\)\s*\{)',
+                  r'(func\s+applicationDidEnterBackground\s*\([^)]*\)\s*\{)',
+              ]:
+                  m = re.search(pattern, text)
+                  if m:
+                      window_after = text[m.end():m.end() + 220]
+                      if "OblivionNativePlayer.shared.handleEnterBackground()" not in window_after:
+                          text = text[:m.end()] + "\n" + call_bg + text[m.end():]
+
               native_player_swift = r'''
           // BEGIN_OBLIVION_NATIVE_PLAYER
           final class OblivionNativePlayer: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
               static let shared = OblivionNativePlayer()
 
+              private weak var hostViewController: CAPBridgeViewController?
               private weak var bridgeWebView: WKWebView?
               private var playerWebView: WKWebView?
               private var isAttached = false
               private var isHtmlReady = false
               private var pendingScripts: [String] = []
+              private var shouldBePlaying = false
+              private var isVideoMode = false
+              private var lastLoadTimestamp: TimeInterval = 0
+              private var remoteCommandsConfigured = false
+              private var nowPlayingTitle: String = "Oblivion"
+              private var nowPlayingArtist: String = ""
+              private var nowPlayingAlbum: String = "Oblivion"
+              private var nowPlayingDuration: Double = 0
+              private var nowPlayingElapsed: Double = 0
+              private var nowPlayingRate: Double = 1.0
+              private var nowPlayingArtworkUrl: String = ""
+              private var cachedArtworkUrl: String = ""
+              private var cachedArtwork: MPMediaItemArtwork?
 
               func attach(to viewController: UIViewController?) {
                   let resolvedVC = (viewController as? CAPBridgeViewController)
@@ -406,6 +431,7 @@ jobs:
                       return
                   }
                   isAttached = true
+                  hostViewController = capVC
                   bridgeWebView = mainWebView
 
                   mainWebView.configuration.userContentController.removeScriptMessageHandler(forName: "oblivionPlayer")
@@ -414,6 +440,7 @@ jobs:
 
                   let config = WKWebViewConfiguration()
                   config.allowsInlineMediaPlayback = true
+                  config.allowsPictureInPictureMediaPlayback = true
                   config.mediaTypesRequiringUserActionForPlayback = []
                   config.userContentController.add(self, name: "oblivionPlayerEvent")
 
@@ -421,21 +448,41 @@ jobs:
                   pwv.alpha = 0.01
                   pwv.isUserInteractionEnabled = false
                   pwv.scrollView.isScrollEnabled = false
+                  pwv.scrollView.bounces = false
                   pwv.backgroundColor = .black
                   pwv.isOpaque = false
                   pwv.navigationDelegate = self
+                  pwv.autoresizingMask = []
 
                   capVC.view.insertSubview(pwv, at: 0)
                   playerWebView = pwv
+
+                  configureRemoteCommandsIfNeeded()
+                  NotificationCenter.default.addObserver(
+                      self,
+                      selector: #selector(handleAudioInterruption(_:)),
+                      name: AVAudioSession.interruptionNotification,
+                      object: nil
+                  )
 
                   let html = """
           <!doctype html>
           <html>
           <head>
           <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
           <meta name="referrer" content="strict-origin-when-cross-origin">
-          <style>html,body,#player{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}</style>
+          <style>
+            html, body, #player, iframe {
+              margin: 0;
+              padding: 0;
+              width: 100% !important;
+              height: 100% !important;
+              background: #000;
+              overflow: hidden;
+              border: 0;
+            }
+          </style>
           </head>
           <body>
           <div id="player"></div>
@@ -492,18 +539,19 @@ jobs:
               try {
                 if (!ytPlayer) {
                   ytPlayer = new YT.Player('player', {
-                    width: '320',
-                    height: '200',
+                    width: '100%',
+                    height: '100%',
                     host: 'https://www.youtube.com',
                     videoId: videoId,
                     playerVars: {
                       autoplay: 1,
                       playsinline: 1,
-                      controls: 0,
-                      disablekb: 1,
-                      fs: 0,
+                      controls: 1,
+                      disablekb: 0,
+                      fs: 1,
                       rel: 0,
                       iv_load_policy: 3,
+                      modestbranding: 1,
                       origin: 'https://com.app.oblivion'
                     },
                     events: {
@@ -561,6 +609,179 @@ jobs:
                   pwv.loadHTMLString(html, baseURL: URL(string: "https://com.app.oblivion")!)
               }
 
+              private func activateAudioSession() {
+                  do {
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+                      try session.setActive(true)
+                  } catch {
+                      print("AVAudioSession activation error:", error)
+                  }
+              }
+
+              @objc private func handleAudioInterruption(_ notification: Notification) {
+                  guard let userInfo = notification.userInfo,
+                        let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+                        let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+                      return
+                  }
+                  if type == .ended, shouldBePlaying {
+                      if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
+                          let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+                          if options.contains(.shouldResume) {
+                              ensureBackgroundPlayback()
+                          }
+                      } else {
+                          ensureBackgroundPlayback()
+                      }
+                  }
+              }
+
+              func handleEnterBackground() {
+                  guard shouldBePlaying else { return }
+                  ensureBackgroundPlayback()
+              }
+
+              private func ensureBackgroundPlayback() {
+                  activateAudioSession()
+                  let delays: [Double] = [0.0, 0.15, 0.45, 0.9]
+                  for delay in delays {
+                      DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                          if self.shouldBePlaying {
+                              self.runPlayerJS("window.__oblivionPlay();")
+                          }
+                      }
+                  }
+                  updateNowPlayingInfo()
+              }
+
+              private func configureRemoteCommandsIfNeeded() {
+                  guard !remoteCommandsConfigured else { return }
+                  remoteCommandsConfigured = true
+                  let center = MPRemoteCommandCenter.shared()
+
+                  center.playCommand.isEnabled = true
+                  center.playCommand.addTarget { _ in
+                      self.shouldBePlaying = true
+                      self.activateAudioSession()
+                      self.runPlayerJS("window.__oblivionPlay();")
+                      self.emitToBridge(["type": "remote", "action": "play"])
+                      self.updateNowPlayingInfo()
+                      return .success
+                  }
+
+                  center.pauseCommand.isEnabled = true
+                  center.pauseCommand.addTarget { _ in
+                      self.shouldBePlaying = false
+                      self.runPlayerJS("window.__oblivionPause();")
+                      self.emitToBridge(["type": "remote", "action": "pause"])
+                      self.updateNowPlayingInfo()
+                      return .success
+                  }
+
+                  center.nextTrackCommand.isEnabled = true
+                  center.nextTrackCommand.addTarget { _ in
+                      self.emitToBridge(["type": "remote", "action": "next"])
+                      return .success
+                  }
+
+                  center.previousTrackCommand.isEnabled = true
+                  center.previousTrackCommand.addTarget { _ in
+                      self.emitToBridge(["type": "remote", "action": "previous"])
+                      return .success
+                  }
+
+                  center.changePlaybackPositionCommand.isEnabled = true
+                  center.changePlaybackPositionCommand.addTarget { event in
+                      guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                          return .commandFailed
+                      }
+                      let sec = max(0, posEvent.positionTime)
+                      self.nowPlayingElapsed = sec
+                      self.runPlayerJS("window.__oblivionSeek(\(sec));")
+                      self.emitToBridge(["type": "remote", "action": "seek", "seconds": sec])
+                      self.updateNowPlayingInfo()
+                      return .success
+                  }
+              }
+
+              private func updateNowPlayingInfo() {
+                  var info: [String: Any] = [
+                      MPMediaItemPropertyTitle: nowPlayingTitle,
+                      MPMediaItemPropertyArtist: nowPlayingArtist,
+                      MPMediaItemPropertyAlbumTitle: nowPlayingAlbum,
+                      MPMediaItemPropertyPlaybackDuration: max(0, nowPlayingDuration),
+                      MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, nowPlayingElapsed),
+                      MPNowPlayingInfoPropertyPlaybackRate: shouldBePlaying ? max(0.5, nowPlayingRate) : 0.0
+                  ]
+                  if let art = cachedArtwork {
+                      info[MPMediaItemPropertyArtwork] = art
+                  }
+                  MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+
+                  if !nowPlayingArtworkUrl.isEmpty && nowPlayingArtworkUrl != cachedArtworkUrl,
+                     let url = URL(string: nowPlayingArtworkUrl) {
+                      let requestedUrl = nowPlayingArtworkUrl
+                      cachedArtworkUrl = requestedUrl
+                      URLSession.shared.dataTask(with: url) { data, _, _ in
+                          guard let data = data, let img = UIImage(data: data) else { return }
+                          let artwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+                          DispatchQueue.main.async {
+                              if self.cachedArtworkUrl == requestedUrl {
+                                  self.cachedArtwork = artwork
+                                  var updated = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
+                                  updated[MPMediaItemPropertyArtwork] = artwork
+                                  MPNowPlayingInfoCenter.default().nowPlayingInfo = updated
+                              }
+                          }
+                      }.resume()
+                  }
+              }
+
+              private func updateVideoPresentation(active: Bool, rectDict: [String: Any]?) {
+                  DispatchQueue.main.async {
+                      guard let pwv = self.playerWebView,
+                            let capVC = self.hostViewController,
+                            let mainWebView = self.bridgeWebView else {
+                          return
+                      }
+                      self.isVideoMode = active
+                      if active, let d = rectDict {
+                          let x = (d["x"] as? Double) ?? Double((d["x"] as? Int) ?? 0)
+                          let y = (d["y"] as? Double) ?? Double((d["y"] as? Int) ?? 0)
+                          let w = (d["width"] as? Double) ?? Double((d["width"] as? Int) ?? 320)
+                          let h = (d["height"] as? Double) ?? Double((d["height"] as? Int) ?? 180)
+                          let radius = (d["radius"] as? Double) ?? Double((d["radius"] as? Int) ?? 24)
+                          let localRect = CGRect(x: x, y: y, width: max(1, w), height: max(1, h))
+                          let targetFrame = mainWebView.convert(localRect, to: capVC.view)
+                          pwv.frame = targetFrame
+                          pwv.layer.cornerRadius = CGFloat(radius)
+                          pwv.layer.masksToBounds = true
+                          pwv.clipsToBounds = true
+                          pwv.alpha = 1.0
+                          pwv.isUserInteractionEnabled = true
+                          capVC.view.bringSubviewToFront(pwv)
+                      } else {
+                          pwv.alpha = 0.01
+                          pwv.isUserInteractionEnabled = false
+                          pwv.layer.cornerRadius = 0
+                          pwv.frame = CGRect(x: 0, y: 0, width: 320, height: 200)
+                          capVC.view.insertSubview(pwv, at: 0)
+                      }
+                  }
+              }
+
+              private func emitToBridge(_ dict: [String: Any]) {
+                  guard let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+                        let jsonStr = String(data: data, encoding: .utf8) else { return }
+                  DispatchQueue.main.async {
+                      self.bridgeWebView?.evaluateJavaScript(
+                          "window.dispatchEvent(new CustomEvent('oblivion-player-event',{detail:\(jsonStr)}));",
+                          completionHandler: nil
+                      )
+                  }
+              }
+
               func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
                   isHtmlReady = true
                   let scripts = pendingScripts
@@ -588,15 +809,25 @@ jobs:
                       case "load":
                           if let rawId = dict["videoId"] as? String {
                               let safeId = rawId.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+                              lastLoadTimestamp = Date().timeIntervalSince1970
+                              shouldBePlaying = true
+                              activateAudioSession()
                               runPlayerJS("window.__oblivionLoad('\(safeId)');")
                           }
                       case "play":
+                          shouldBePlaying = true
+                          activateAudioSession()
                           runPlayerJS("window.__oblivionPlay();")
+                          updateNowPlayingInfo()
                       case "pause":
+                          shouldBePlaying = false
                           runPlayerJS("window.__oblivionPause();")
+                          updateNowPlayingInfo()
                       case "seek":
                           let sec = (dict["seconds"] as? Double) ?? Double((dict["seconds"] as? Int) ?? 0)
+                          nowPlayingElapsed = max(0, sec)
                           runPlayerJS("window.__oblivionSeek(\(sec));")
+                          updateNowPlayingInfo()
                       case "volume":
                           let vol = (dict["volume"] as? Double) ?? Double((dict["volume"] as? Int) ?? 100)
                           runPlayerJS("window.__oblivionVolume(\(vol));")
@@ -606,19 +837,55 @@ jobs:
                           runPlayerJS("window.__oblivionUnmute();")
                       case "rate":
                           let rate = (dict["rate"] as? Double) ?? 1.0
+                          nowPlayingRate = rate
                           runPlayerJS("window.__oblivionRate(\(rate));")
+                          updateNowPlayingInfo()
+                      case "nowPlaying":
+                          if let title = dict["title"] as? String, !title.isEmpty { nowPlayingTitle = title }
+                          if let artist = dict["artist"] as? String { nowPlayingArtist = artist }
+                          if let album = dict["album"] as? String, !album.isEmpty { nowPlayingAlbum = album }
+                          if let artUrl = dict["artworkUrl"] as? String { nowPlayingArtworkUrl = artUrl }
+                          if let dur = dict["duration"] as? Double, dur > 0 { nowPlayingDuration = dur }
+                          if let cur = dict["currentTime"] as? Double, cur >= 0 { nowPlayingElapsed = cur }
+                          if let rate = dict["playbackRate"] as? Double, rate > 0 { nowPlayingRate = rate }
+                          if let playing = dict["isPlaying"] as? Bool { shouldBePlaying = playing }
+                          updateNowPlayingInfo()
+                      case "setVideoMode":
+                          let active = (dict["active"] as? Bool) ?? false
+                          updateVideoPresentation(active: active, rectDict: active ? dict : nil)
+                      case "updateVideoRect":
+                          if isVideoMode {
+                              updateVideoPresentation(active: true, rectDict: dict)
+                          }
                       default:
                           break
                       }
                   } else if message.name == "oblivionPlayerEvent" {
-                      guard let data = try? JSONSerialization.data(withJSONObject: message.body, options: []),
-                            let jsonStr = String(data: data, encoding: .utf8) else { return }
-                      DispatchQueue.main.async {
-                          self.bridgeWebView?.evaluateJavaScript(
-                              "window.dispatchEvent(new CustomEvent('oblivion-player-event',{detail:\(jsonStr)}));",
-                              completionHandler: nil
-                          )
+                      guard var bodyDict = message.body as? [String: Any] else { return }
+                      let type = bodyDict["type"] as? String ?? ""
+                      let inForeground = UIApplication.shared.applicationState == .active
+                      if type == "time" {
+                          if let t = bodyDict["currentTime"] as? Double { nowPlayingElapsed = max(0, t) }
+                          if let d = bodyDict["duration"] as? Double, d > 0 { nowPlayingDuration = d }
+                          updateNowPlayingInfo()
+                      } else if type == "state" {
+                          let state = (bodyDict["state"] as? Int) ?? -1
+                          bodyDict["inForeground"] = inForeground
+                          if state == 1 {
+                              shouldBePlaying = true
+                              updateNowPlayingInfo()
+                          } else if state == 2 {
+                              let sinceLoad = Date().timeIntervalSince1970 - lastLoadTimestamp
+                              if !inForeground && shouldBePlaying {
+                                  ensureBackgroundPlayback()
+                                  return
+                              } else if inForeground && sinceLoad > 1.5 {
+                                  shouldBePlaying = false
+                                  updateNowPlayingInfo()
+                              }
+                          }
                       }
+                      emitToBridge(bodyDict)
                   }
               }
           }

@@ -1,24 +1,15 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import YouTube, { YouTubeProps } from 'react-youtube';
 import { useAudio } from '../../context/AudioContext';
-import { isCapacitorNative } from '../../utils/native';
+import {
+  getIosNativePlayerHandler,
+  isCapacitorNative,
+  isIosDevice,
+  sendIosNativePlayerCommand,
+} from '../../utils/native';
 import { fetchNativeAudioStreamUrl } from '../../utils/youtube';
 
 const MAX_CONSECUTIVE_ERRORS = 2;
-
-function getIosNativePlayerHandler(): { postMessage: (msg: Record<string, any>) => void } | null {
-  if (typeof window === 'undefined') return null;
-  const win = window as any;
-  return win?.webkit?.messageHandlers?.oblivionPlayer || null;
-}
-
-function isIosDevice(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  return (
-    /iPhone|iPad|iPod/i.test(navigator.userAgent || '') ||
-    (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1)
-  );
-}
 
 /**
  * Generates a real 2-second silent PCM WAV Blob URL so iOS Safari / WebKit
@@ -69,6 +60,9 @@ export const HiddenYouTubeEngine: React.FC = () => {
     updateCurrentTimeFromPlayer,
     handlePlaybackEnded,
     togglePlayPause,
+    nextTrack,
+    previousTrack,
+    seek,
   } = useAudio();
 
   const isNative = isCapacitorNative();
@@ -95,6 +89,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const isMutedRef = useRef<boolean>(isMuted);
   const playbackRateRef = useRef<number>(playbackRate);
   const currentTrackIdRef = useRef<string | null>(currentTrack?.id || null);
+  const lastTrackLoadAtRef = useRef<number>(0);
   const audioBridgeRef = useRef<any>(null);
   const nativeFallbackRef = useRef<string | null>(nativeUseIframeFallbackForId);
 
@@ -169,17 +164,14 @@ export const HiddenYouTubeEngine: React.FC = () => {
     if (!handler) return;
 
     const send = (msg: Record<string, any>) => {
-      try {
-        handler.postMessage(msg);
-      } catch (e) {
-        console.warn('iOS native player message error:', e);
-      }
+      sendIosNativePlayerCommand(msg);
     };
 
     const bridge = {
       loadVideoById: (id: string) => {
         if (!id) return;
         lastLoadedTrackIdRef.current = id;
+        lastTrackLoadAtRef.current = Date.now();
         iosTimeRef.current = 0;
         iosDurationRef.current = 0;
         send({ cmd: 'load', videoId: id });
@@ -222,11 +214,31 @@ export const HiddenYouTubeEngine: React.FC = () => {
       } else if (detail.type === 'state') {
         if (detail.state === 1) {
           consecutiveErrorsRef.current = 0;
+          if (!isPlayingRef.current && Date.now() - lastTrackLoadAtRef.current > 800) {
+            togglePlayPause();
+          }
+        } else if (detail.state === 2) {
+          if (isPlayingRef.current && detail.inForeground && Date.now() - lastTrackLoadAtRef.current > 1500) {
+            togglePlayPause();
+          }
         } else if (detail.state === 0) {
           consecutiveErrorsRef.current = 0;
           handlePlaybackEnded();
         } else if (detail.state === 5 && isPlayingRef.current) {
           send({ cmd: 'play' });
+        }
+      } else if (detail.type === 'remote') {
+        if (detail.action === 'play' && !isPlayingRef.current) {
+          togglePlayPause();
+        } else if (detail.action === 'pause' && isPlayingRef.current) {
+          togglePlayPause();
+        } else if (detail.action === 'next') {
+          nextTrack();
+        } else if (detail.action === 'previous') {
+          previousTrack();
+        } else if (detail.action === 'seek') {
+          const s = Number(detail.seconds);
+          if (isFinite(s)) seek(s);
         }
       } else if (detail.type === 'error') {
         handleFatalTrackError(`ios-native-player:${detail.code}`, detail);
@@ -237,7 +249,33 @@ export const HiddenYouTubeEngine: React.FC = () => {
     return () => {
       window.removeEventListener('oblivion-player-event', onNativeEvent);
     };
-  }, [hasIosBridge, setYtPlayerInstance, updateCurrentTimeFromPlayer, handlePlaybackEnded, handleFatalTrackError]);
+  }, [
+    hasIosBridge,
+    setYtPlayerInstance,
+    updateCurrentTimeFromPlayer,
+    handlePlaybackEnded,
+    handleFatalTrackError,
+    togglePlayPause,
+    nextTrack,
+    previousTrack,
+    seek,
+  ]);
+
+  // Keep native iOS Lock Screen / Control Center Now Playing info in sync
+  useEffect(() => {
+    if (!hasIosBridge || !currentTrack) return;
+    sendIosNativePlayerCommand({
+      cmd: 'nowPlaying',
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      album: 'Oblivion',
+      artworkUrl: currentTrack.highResThumbnail || currentTrack.thumbnail || '',
+      duration: Math.max(0, iosDurationRef.current || currentTrack.duration || 0),
+      currentTime: Math.max(0, iosTimeRef.current || 0),
+      isPlaying,
+      playbackRate: playbackRate || 1,
+    });
+  }, [hasIosBridge, currentTrack?.id, currentTrack?.title, currentTrack?.artist, isPlaying, playbackRate]);
 
   // ------------------------------------------------------------------
   // 2. Android / fallback native direct <audio> stream via CapacitorHttp
@@ -466,9 +504,10 @@ export const HiddenYouTubeEngine: React.FC = () => {
     if (hasIosBridge) {
       if (lastLoadedTrackIdRef.current !== currentTrack.id) {
         lastLoadedTrackIdRef.current = currentTrack.id;
+        lastTrackLoadAtRef.current = Date.now();
         iosTimeRef.current = 0;
         iosDurationRef.current = currentTrack.duration || 0;
-        getIosNativePlayerHandler()?.postMessage({ cmd: 'load', videoId: currentTrack.id });
+        sendIosNativePlayerCommand({ cmd: 'load', videoId: currentTrack.id });
       }
       return;
     }

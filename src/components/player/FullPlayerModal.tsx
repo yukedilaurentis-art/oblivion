@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useAudio } from '../../context/AudioContext';
 import { formatTime } from '../../utils/youtube';
+import {
+  getIosNativePlayerHandler,
+  isCapacitorNative,
+  sendIosNativePlayerCommand,
+} from '../../utils/native';
 import { AddToPlaylistModal } from '../modals/AddToPlaylistModal';
 import { SleepTimerModal } from '../modals/SleepTimerModal';
 import { ShareModal } from '../modals/ShareModal';
@@ -50,8 +55,11 @@ export const FullPlayerModal: React.FC = () => {
     sleepTimerMinutes,
     currentAccent,
     openChannelModal,
+    selectedChannelName,
   } = useAudio();
 
+  const isNative = isCapacitorNative();
+  const [hasIosBridge, setHasIosBridge] = useState<boolean>(() => Boolean(getIosNativePlayerHandler()));
   const [isPlaylistModalOpen, setIsPlaylistModalOpen] = useState(false);
   const [isSleepModalOpen, setIsSleepModalOpen] = useState(false);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
@@ -64,6 +72,90 @@ export const FullPlayerModal: React.FC = () => {
   const pipTimerRef = useRef<number | null>(null);
   const pipThumbRef = useRef<HTMLImageElement | null>(null);
   const pipTrackIdRef = useRef<string | null>(null);
+  const videoSlotRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Track availability of native iOS OblivionNativePlayer WKWebView bridge
+  useEffect(() => {
+    if (hasIosBridge) return;
+    const onReady = () => {
+      if (getIosNativePlayerHandler()) setHasIosBridge(true);
+    };
+    onReady();
+    window.addEventListener('oblivion-native-ready', onReady);
+    return () => {
+      window.removeEventListener('oblivion-native-ready', onReady);
+    };
+  }, [hasIosBridge]);
+
+  const anyOverlayOpen =
+    isPlaylistModalOpen ||
+    isSleepModalOpen ||
+    isShareModalOpen ||
+    isQueueOpen ||
+    isBatterySaverOpen ||
+    showSpeedMenu ||
+    Boolean(selectedChannelName);
+
+  const shouldShowNativeIosVideo = hasIosBridge && isFullPlayerOpen && isVideoModeActive && !anyOverlayOpen;
+
+  // Position the live native iOS YouTube WKWebView directly inside the artwork/video card
+  useEffect(() => {
+    if (!hasIosBridge) return;
+
+    if (!shouldShowNativeIosVideo) {
+      sendIosNativePlayerCommand({ cmd: 'setVideoMode', active: false });
+      return;
+    }
+
+    const syncRect = (cmd: 'setVideoMode' | 'updateVideoRect') => {
+      const el = videoSlotRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 10 || rect.height < 10) return;
+      sendIosNativePlayerCommand({
+        cmd,
+        active: true,
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+        radius: 24,
+      });
+    };
+
+    const raf1 = window.requestAnimationFrame(() => syncRect('setVideoMode'));
+    const timer = window.setTimeout(() => syncRect('updateVideoRect'), 380);
+    const onResizeOrScroll = () => syncRect('updateVideoRect');
+
+    window.addEventListener('resize', onResizeOrScroll);
+    const scroller = scrollContainerRef.current;
+    if (scroller) {
+      scroller.addEventListener('scroll', onResizeOrScroll, { passive: true });
+    }
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && videoSlotRef.current) {
+      ro = new ResizeObserver(() => syncRect('updateVideoRect'));
+      ro.observe(videoSlotRef.current);
+    }
+
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.clearTimeout(timer);
+      window.removeEventListener('resize', onResizeOrScroll);
+      if (scroller) scroller.removeEventListener('scroll', onResizeOrScroll);
+      if (ro) ro.disconnect();
+    };
+  }, [hasIosBridge, shouldShowNativeIosVideo, currentTrack?.id]);
+
+  // Always return native WKWebView to hidden background audio mode on unmount
+  useEffect(() => {
+    return () => {
+      if (getIosNativePlayerHandler()) {
+        sendIosNativePlayerCommand({ cmd: 'setVideoMode', active: false });
+      }
+    };
+  }, []);
 
   // Preload artwork image for PiP canvas drawing
   useEffect(() => {
@@ -184,6 +276,14 @@ export const FullPlayerModal: React.FC = () => {
   };
 
   const handleTogglePiP = async () => {
+    // On native iOS / Android, swap directly to the real original YouTube video
+    // instead of opening a fake muted canvas "LIVE" stream.
+    if (isNative || hasIosBridge) {
+      setIsPipActive(false);
+      setIsVideoModeActive((prev) => !prev);
+      return;
+    }
+
     try {
       let videoEl = document.getElementById('pip-canvas-video') as any;
       if (document.pictureInPictureElement) {
@@ -315,19 +415,37 @@ export const FullPlayerModal: React.FC = () => {
       </div>
 
       {/* Main Content Area */}
-      <div className="relative z-10 flex-1 flex flex-col items-center justify-between px-6 py-4 max-w-md mx-auto w-full overflow-y-auto no-scrollbar">
+      <div
+        ref={scrollContainerRef}
+        className="relative z-10 flex-1 flex flex-col items-center justify-between px-6 py-4 max-w-md mx-auto w-full overflow-y-auto no-scrollbar"
+      >
         {/* Artwork / Video Container */}
         <div className="w-full flex flex-col items-center justify-center my-auto pt-2 pb-4">
           {isVideoModeActive ? (
-            <div className="relative w-full aspect-video rounded-3xl overflow-hidden shadow-2xl border border-white/10 bg-black">
-              <iframe
-                src={`https://www.youtube-nocookie.com/embed/${currentTrack.id}?autoplay=1&controls=1&modestbranding=1&rel=0&playsinline=1&start=${Math.floor(currentTime)}`}
-                title={currentTrack.title}
-                className="w-full h-full border-0"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-              />
-            </div>
+            hasIosBridge ? (
+              <div
+                ref={videoSlotRef}
+                className="relative w-full aspect-video rounded-3xl overflow-hidden shadow-2xl border border-white/10 bg-black flex items-center justify-center"
+              >
+                {anyOverlayOpen && (
+                  <img
+                    src={currentTrack.highResThumbnail || currentTrack.thumbnail}
+                    alt={currentTrack.title}
+                    className="w-full h-full object-cover opacity-50"
+                  />
+                )}
+              </div>
+            ) : (
+              <div className="relative w-full aspect-video rounded-3xl overflow-hidden shadow-2xl border border-white/10 bg-black">
+                <iframe
+                  src={`https://www.youtube-nocookie.com/embed/${currentTrack.id}?autoplay=1&controls=1&modestbranding=1&rel=0&playsinline=1&start=${Math.floor(currentTime)}`}
+                  title={currentTrack.title}
+                  className="w-full h-full border-0"
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                  allowFullScreen
+                />
+              </div>
+            )
           ) : (
             <div className="relative w-72 h-72 sm:w-80 sm:h-80 rounded-3xl overflow-hidden shadow-[0_15px_50px_rgba(0,0,0,0.9)] border border-white/10 group">
               <img
