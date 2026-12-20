@@ -565,3 +565,132 @@ export async function fetchChannelTracks(artistNameOrId: string): Promise<Track[
     return [];
   }
 }
+
+export interface NativeAudioStream {
+  url: string;
+  mimeType: string;
+  duration: number;
+  title?: string;
+  author?: string;
+}
+
+const nativeStreamCache = new Map<string, { stream: NativeAudioStream; expiresAt: number }>();
+
+/**
+ * Resolves a directly playable audio stream URL (m4a/mp4 or HLS) for native iOS/Android
+ * using CapacitorHttp against YouTube InnerTube player clients (no CORS, no Error 153).
+ */
+export async function fetchNativeAudioStreamUrl(videoId: string): Promise<NativeAudioStream | null> {
+  if (!videoId || !isCapacitorNative()) return null;
+
+  const cached = nativeStreamCache.get(videoId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.stream;
+  }
+
+  const clients = [
+    {
+      ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+      context: {
+        client: {
+          clientName: 'IOS',
+          clientVersion: '20.10.4',
+          deviceMake: 'Apple',
+          deviceModel: 'iPhone16,2',
+          hl: 'pt',
+          gl: 'BR',
+        },
+      },
+    },
+    {
+      ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+      context: {
+        client: {
+          clientName: 'ANDROID',
+          clientVersion: '20.10.38',
+          androidSdkVersion: 35,
+          hl: 'pt',
+          gl: 'BR',
+        },
+      },
+    },
+    {
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      context: {
+        client: {
+          clientName: 'ANDROID_VR',
+          clientVersion: '1.60.19',
+          deviceMake: 'Oculus',
+          deviceModel: 'Quest 3',
+          osName: 'Android',
+          osVersion: '12L',
+          androidSdkVersion: 32,
+          hl: 'pt',
+          gl: 'BR',
+        },
+      },
+    },
+  ];
+
+  for (const c of clients) {
+    try {
+      const response = await CapacitorHttp.request({
+        url: 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': c.ua,
+          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+        },
+        data: {
+          context: c.context,
+          videoId,
+        },
+        connectTimeout: 8000,
+        readTimeout: 8000,
+      });
+
+      if (response.status < 200 || response.status >= 300 || !response.data) continue;
+      const data = typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
+      if (data?.playabilityStatus?.status !== 'OK') continue;
+
+      const adaptive: any[] = data?.streamingData?.adaptiveFormats || [];
+      const mp4Audio = adaptive
+        .filter((f) => typeof f?.mimeType === 'string' && f.mimeType.startsWith('audio/mp4') && typeof f?.url === 'string')
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+      const chosen = mp4Audio.find((f) => (f.bitrate || 0) <= 192000) || mp4Audio[0];
+      const duration = parseInt(data?.videoDetails?.lengthSeconds || '0', 10) || 0;
+
+      if (chosen?.url) {
+        const stream: NativeAudioStream = {
+          url: chosen.url,
+          mimeType: chosen.mimeType || 'audio/mp4',
+          duration,
+          title: data?.videoDetails?.title,
+          author: data?.videoDetails?.author,
+        };
+        nativeStreamCache.set(videoId, { stream, expiresAt: Date.now() + 10 * 60 * 1000 });
+        return stream;
+      }
+
+      // iOS AVPlayer also supports YouTube HLS manifest directly
+      const hlsUrl = data?.streamingData?.hlsManifestUrl;
+      if (typeof hlsUrl === 'string' && hlsUrl.startsWith('http')) {
+        const stream: NativeAudioStream = {
+          url: hlsUrl,
+          mimeType: 'application/vnd.apple.mpegurl',
+          duration,
+          title: data?.videoDetails?.title,
+          author: data?.videoDetails?.author,
+        };
+        nativeStreamCache.set(videoId, { stream, expiresAt: Date.now() + 10 * 60 * 1000 });
+        return stream;
+      }
+    } catch (err) {
+      console.warn('Native audio stream lookup failed:', err);
+    }
+  }
+
+  return null;
+}

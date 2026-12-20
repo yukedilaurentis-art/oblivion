@@ -1,10 +1,15 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import YouTube, { YouTubeProps } from 'react-youtube';
 import { useAudio } from '../../context/AudioContext';
+import { isCapacitorNative } from '../../utils/native';
+import { fetchNativeAudioStreamUrl } from '../../utils/youtube';
+
+const MAX_CONSECUTIVE_ERRORS = 2;
 
 /**
  * Generates a real 2-second silent PCM WAV Blob URL so iOS Safari / WebKit
  * keeps an active AVAudioSession rather than discarding a 0-byte header.
+ * Used only on the web YouTube iframe engine (native uses a real <audio> stream).
  */
 function createSilentWavBlobUrl(): string {
   const sampleRate = 8000;
@@ -32,7 +37,6 @@ function createSilentWavBlobUrl(): string {
   writeString(36, 'data');
   view.setUint32(40, numSamples, true);
 
-  // Fill 8-bit PCM silence (128 = zero amplitude)
   const samples = new Uint8Array(buffer, 44);
   samples.fill(128);
 
@@ -44,21 +48,218 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const {
     currentTrack,
     isPlaying,
+    volume,
+    isMuted,
+    playbackRate,
     setYtPlayerInstance,
     updateCurrentTimeFromPlayer,
     handlePlaybackEnded,
+    togglePlayPause,
   } = useAudio();
 
+  const isNative = isCapacitorNative();
+  // On native, default to direct <audio> stream; fall back to iframe only for tracks that can't resolve a stream
+  const [nativeUseIframeFallbackForId, setNativeUseIframeFallbackForId] = useState<string | null>(null);
+
   const playerRef = useRef<any>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const timerRef = useRef<any>(null);
   const silentAudioRef = useRef<HTMLAudioElement | null>(null);
   const silentUrlRef = useRef<string | null>(null);
   const lastLoadedTrackIdRef = useRef<string | null>(null);
+  const loadTokenRef = useRef<number>(0);
+  const consecutiveErrorsRef = useRef<number>(0);
   const isPlayingRef = useRef<boolean>(isPlaying);
-  isPlayingRef.current = isPlaying;
+  const volumeRef = useRef<number>(volume);
+  const isMutedRef = useRef<boolean>(isMuted);
+  const playbackRateRef = useRef<number>(playbackRate);
+  const currentTrackIdRef = useRef<string | null>(currentTrack?.id || null);
+  const audioBridgeRef = useRef<any>(null);
+  const nativeFallbackRef = useRef<string | null>(nativeUseIframeFallbackForId);
 
-  // Real silent audio keep-alive for mobile background playback persistence
+  isPlayingRef.current = isPlaying;
+  volumeRef.current = volume;
+  isMutedRef.current = isMuted;
+  playbackRateRef.current = playbackRate;
+  currentTrackIdRef.current = currentTrack?.id || null;
+  nativeFallbackRef.current = nativeUseIframeFallbackForId;
+
+  const handleFatalTrackError = useCallback(
+    (source: string, err: unknown) => {
+      consecutiveErrorsRef.current += 1;
+      console.warn(`Playback error (${source}, count=${consecutiveErrorsRef.current}):`, err);
+
+      if (consecutiveErrorsRef.current >= MAX_CONSECUTIVE_ERRORS) {
+        // Stop infinite rapid-fire queue skipping; pause so the user keeps control
+        console.warn('Reached max consecutive playback errors; pausing to prevent skip loop.');
+        if (isPlayingRef.current) {
+          togglePlayPause();
+        }
+        return;
+      }
+
+      handlePlaybackEnded();
+    },
+    [handlePlaybackEnded, togglePlayPause]
+  );
+
+  // Load direct audio stream on native Capacitor (no YouTube Error 153 / 150, real iOS background audio)
+  const loadNativeAudioForTrack = useCallback(
+    async (videoId: string) => {
+      const audio = audioRef.current;
+      if (!audio) return;
+
+      const token = ++loadTokenRef.current;
+      lastLoadedTrackIdRef.current = videoId;
+      nativeFallbackRef.current = null;
+      setNativeUseIframeFallbackForId((prev) => (prev === videoId ? null : prev));
+      if (audioBridgeRef.current) {
+        playerRef.current = audioBridgeRef.current;
+        setYtPlayerInstance(audioBridgeRef.current);
+      }
+
+      try {
+        audio.pause();
+        const stream = await fetchNativeAudioStreamUrl(videoId);
+        if (loadTokenRef.current !== token) return; // superseded by newer track selection
+
+        if (!stream?.url) {
+          console.warn('No direct native audio stream for track; trying iframe fallback:', videoId);
+          setNativeUseIframeFallbackForId(videoId);
+          return;
+        }
+
+        audio.src = stream.url;
+        audio.volume = isMutedRef.current ? 0 : Math.min(1, Math.max(0, volumeRef.current / 100));
+        audio.playbackRate = playbackRateRef.current || 1;
+        audio.load();
+
+        if (isPlayingRef.current) {
+          await audio.play().catch((playErr) => {
+            console.warn('Native audio play() waiting or rejected:', playErr);
+          });
+        }
+      } catch (err) {
+        if (loadTokenRef.current !== token) return;
+        console.warn('Error loading native audio stream; trying iframe fallback:', err);
+        nativeFallbackRef.current = videoId;
+        setNativeUseIframeFallbackForId(videoId);
+      }
+    },
+    [setYtPlayerInstance]
+  );
+
+  // Register YouTube-compatible bridge for native HTML5 <audio> element
   useEffect(() => {
+    if (!isNative) return;
+
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    const bridge = {
+      loadVideoById: (id: string) => {
+        if (id) loadNativeAudioForTrack(id);
+      },
+      playVideo: () => {
+        const el = audioRef.current;
+        if (el && el.src) {
+          el.play().catch(() => {});
+        }
+      },
+      pauseVideo: () => {
+        audioRef.current?.pause();
+      },
+      seekTo: (seconds: number) => {
+        const el = audioRef.current;
+        if (el && isFinite(seconds)) {
+          try {
+            el.currentTime = Math.max(0, seconds);
+          } catch {
+            // ignore before metadata
+          }
+        }
+      },
+      getCurrentTime: () => audioRef.current?.currentTime || 0,
+      getDuration: () => {
+        const d = audioRef.current?.duration;
+        return d && isFinite(d) ? d : 0;
+      },
+      setVolume: (vol: number) => {
+        const el = audioRef.current;
+        if (el) {
+          el.volume = Math.min(1, Math.max(0, vol / 100));
+          el.muted = vol === 0;
+        }
+      },
+      mute: () => {
+        if (audioRef.current) audioRef.current.muted = true;
+      },
+      unMute: () => {
+        if (audioRef.current) audioRef.current.muted = false;
+      },
+      setPlaybackRate: (rate: number) => {
+        if (audioRef.current && rate > 0) {
+          audioRef.current.playbackRate = rate;
+        }
+      },
+    };
+
+    audioBridgeRef.current = bridge;
+    if (nativeFallbackRef.current !== currentTrackIdRef.current) {
+      playerRef.current = bridge;
+      setYtPlayerInstance(bridge);
+    }
+
+    const onTimeUpdate = () => {
+      const el = audioRef.current;
+      if (!el || nativeFallbackRef.current === currentTrackIdRef.current) return;
+      const dur = el.duration && isFinite(el.duration) ? el.duration : 0;
+      updateCurrentTimeFromPlayer(el.currentTime || 0, dur);
+    };
+    const onPlaying = () => {
+      consecutiveErrorsRef.current = 0;
+    };
+    const onEnded = () => {
+      if (nativeFallbackRef.current === currentTrackIdRef.current) return;
+      consecutiveErrorsRef.current = 0;
+      handlePlaybackEnded();
+    };
+    const onError = () => {
+      const trackId = currentTrackIdRef.current;
+      if (!trackId || !audio.src) return;
+      // Only fall back to iframe once per track if native <audio> fails
+      if (nativeFallbackRef.current !== trackId) {
+        console.warn('Native <audio> failed for track; falling back to iframe:', trackId);
+        nativeFallbackRef.current = trackId;
+        setNativeUseIframeFallbackForId(trackId);
+      } else {
+        handleFatalTrackError('native-audio', audio.error);
+      }
+    };
+
+    audio.addEventListener('timeupdate', onTimeUpdate);
+    audio.addEventListener('playing', onPlaying);
+    audio.addEventListener('ended', onEnded);
+    audio.addEventListener('error', onError);
+
+    return () => {
+      audio.removeEventListener('timeupdate', onTimeUpdate);
+      audio.removeEventListener('playing', onPlaying);
+      audio.removeEventListener('ended', onEnded);
+      audio.removeEventListener('error', onError);
+    };
+  }, [
+    isNative,
+    loadNativeAudioForTrack,
+    setYtPlayerInstance,
+    updateCurrentTimeFromPlayer,
+    handlePlaybackEnded,
+    handleFatalTrackError,
+  ]);
+
+  // Real silent audio keep-alive ONLY on Web (native <audio> keeps AVAudioSession alive directly)
+  useEffect(() => {
+    if (isNative) return;
     if (!silentAudioRef.current) {
       const url = createSilentWavBlobUrl();
       silentUrlRef.current = url;
@@ -72,34 +273,31 @@ export const HiddenYouTubeEngine: React.FC = () => {
     }
 
     if (isPlaying) {
-      silentAudioRef.current.play().catch(() => {
-        // user interaction needed if autoplay blocked
-      });
+      silentAudioRef.current.play().catch(() => {});
     } else if (silentAudioRef.current) {
       silentAudioRef.current.pause();
     }
-  }, [isPlaying]);
+  }, [isNative, isPlaying]);
 
   useEffect(() => {
     return () => {
-      if (silentAudioRef.current) {
-        silentAudioRef.current.pause();
-      }
-      if (silentUrlRef.current) {
-        URL.revokeObjectURL(silentUrlRef.current);
-      }
+      if (silentAudioRef.current) silentAudioRef.current.pause();
+      if (silentUrlRef.current) URL.revokeObjectURL(silentUrlRef.current);
     };
   }, []);
 
-  // Maintain playback when tab is backgrounded or screen locked
+  // Maintain playback when app is backgrounded or screen locked
   useEffect(() => {
     const resumeIfPlaying = () => {
       if (!isPlayingRef.current) return;
-      if (silentAudioRef.current) {
+      if (!isNative && silentAudioRef.current) {
         silentAudioRef.current.play().catch(() => {});
       }
       const attemptPlay = () => {
-        if (isPlayingRef.current && playerRef.current && typeof playerRef.current.playVideo === 'function') {
+        if (!isPlayingRef.current) return;
+        if (isNative && audioRef.current && audioRef.current.src && audioRef.current.paused) {
+          audioRef.current.play().catch(() => {});
+        } else if (playerRef.current && typeof playerRef.current.playVideo === 'function') {
           try {
             playerRef.current.playVideo();
           } catch {
@@ -120,11 +318,19 @@ export const HiddenYouTubeEngine: React.FC = () => {
       window.removeEventListener('pagehide', resumeIfPlaying);
       window.removeEventListener('blur', resumeIfPlaying);
     };
-  }, []);
+  }, [isNative]);
 
-  // Sync current track changes to force immediate play
+  // Sync track changes
   useEffect(() => {
-    if (!playerRef.current || !currentTrack) return;
+    if (!currentTrack) return;
+    if (isNative) {
+      if (lastLoadedTrackIdRef.current !== currentTrack.id) {
+        loadNativeAudioForTrack(currentTrack.id);
+      }
+      return;
+    }
+
+    if (!playerRef.current) return;
     if (lastLoadedTrackIdRef.current !== currentTrack.id) {
       lastLoadedTrackIdRef.current = currentTrack.id;
       try {
@@ -138,10 +344,18 @@ export const HiddenYouTubeEngine: React.FC = () => {
         console.warn('Error auto-playing video on track change:', e);
       }
     }
-  }, [currentTrack?.id, isPlaying]);
+  }, [currentTrack?.id, isNative, loadNativeAudioForTrack]);
 
-  // Sync play/pause commands to ref instance
+  // Sync play/pause
   useEffect(() => {
+    if (isNative && audioRef.current && nativeUseIframeFallbackForId !== currentTrack?.id) {
+      if (isPlaying && audioRef.current.src) {
+        audioRef.current.play().catch(() => {});
+      } else {
+        audioRef.current.pause();
+      }
+      return;
+    }
     if (!playerRef.current) return;
     try {
       if (isPlaying) {
@@ -152,7 +366,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
     } catch {
       // player instance loading
     }
-  }, [isPlaying]);
+  }, [isPlaying, isNative, nativeUseIframeFallbackForId, currentTrack?.id]);
 
   // Tick timer to sync progress time to AudioContext
   useEffect(() => {
@@ -180,6 +394,14 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const onPlayerReady: YouTubeProps['onReady'] = (event) => {
     playerRef.current = event.target;
     setYtPlayerInstance(event.target);
+    try {
+      const iframe = event.target.getIframe?.();
+      if (iframe) {
+        iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+      }
+    } catch {
+      // ignore
+    }
     if (isPlayingRef.current) {
       try {
         event.target.playVideo();
@@ -191,9 +413,12 @@ export const HiddenYouTubeEngine: React.FC = () => {
 
   const onPlayerStateChange: YouTubeProps['onStateChange'] = (event) => {
     // YT.PlayerState: -1 (unstarted), 0 (ended), 1 (playing), 2 (paused), 3 (buffering), 5 (cued)
-    if (event.data === 0) {
+    if (event.data === 1) {
+      consecutiveErrorsRef.current = 0;
+    } else if (event.data === 0) {
+      consecutiveErrorsRef.current = 0;
       handlePlaybackEnded();
-    } else if (isPlayingRef.current && (event.data === 5 || event.data === -1 || event.data === 2)) {
+    } else if (isPlayingRef.current && event.data === 5) {
       try {
         if (typeof event.target.playVideo === 'function') {
           event.target.playVideo();
@@ -204,9 +429,12 @@ export const HiddenYouTubeEngine: React.FC = () => {
     }
   };
 
+  const shouldUseNativeAudio = isNative && nativeUseIframeFallbackForId !== currentTrack?.id;
+
   const opts: YouTubeProps['opts'] = {
     height: '112',
     width: '200',
+    host: isNative ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com',
     playerVars: {
       autoplay: 1,
       controls: 0,
@@ -216,27 +444,45 @@ export const HiddenYouTubeEngine: React.FC = () => {
       rel: 0,
       iv_load_policy: 3,
       playsinline: 1,
+      // Only pass origin on http(s) web origins; YouTube rejects capacitor://localhost (Error 153)
+      ...(typeof window !== 'undefined' && /^https?:\/\//.test(window.location.origin)
+        ? { origin: window.location.origin }
+        : {}),
     },
   };
 
-  if (!currentTrack) return null;
-
   return (
-    <div
-      className="fixed bottom-0 right-0 pointer-events-none opacity-[0.001] z-[-1] w-[200px] h-[112px] overflow-hidden"
-      aria-hidden="true"
-    >
-      <YouTube
-        videoId={currentTrack.id}
-        opts={opts}
-        onReady={onPlayerReady}
-        onStateChange={onPlayerStateChange}
-        onEnd={handlePlaybackEnded}
-        onError={(err) => {
-          console.warn('YouTube error, proceeding to next track:', err);
-          handlePlaybackEnded();
-        }}
-      />
-    </div>
+    <>
+      {isNative && (
+        <audio
+          ref={audioRef}
+          playsInline
+          preload="auto"
+          className="hidden"
+          aria-hidden="true"
+        />
+      )}
+
+      {currentTrack && !shouldUseNativeAudio && (
+        <div
+          className="fixed bottom-0 right-0 pointer-events-none opacity-[0.001] z-[-1] w-[200px] h-[112px] overflow-hidden"
+          aria-hidden="true"
+        >
+          <YouTube
+            videoId={currentTrack.id}
+            opts={opts}
+            onReady={onPlayerReady}
+            onStateChange={onPlayerStateChange}
+            onEnd={() => {
+              consecutiveErrorsRef.current = 0;
+              handlePlaybackEnded();
+            }}
+            onError={(err) => {
+              handleFatalTrackError(`youtube-iframe:${err?.data}`, err);
+            }}
+          />
+        </div>
+      )}
+    </>
   );
 };
