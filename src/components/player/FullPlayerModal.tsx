@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useAudio } from '../../context/AudioContext';
 import { formatTime } from '../../utils/youtube';
 import { AddToPlaylistModal } from '../modals/AddToPlaylistModal';
@@ -59,7 +59,107 @@ export const FullPlayerModal: React.FC = () => {
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [isBatterySaverOpen, setIsBatterySaverOpen] = useState(false);
   const [isVideoModeActive, setIsVideoModeActive] = useState(false);
+  const [isPipActive, setIsPipActive] = useState(false);
   const [downloadToast, setDownloadToast] = useState(false);
+  const pipTimerRef = useRef<number | null>(null);
+  const pipThumbRef = useRef<HTMLImageElement | null>(null);
+  const pipTrackIdRef = useRef<string | null>(null);
+
+  // Preload artwork image for PiP canvas drawing
+  useEffect(() => {
+    if (!currentTrack) return;
+    if (pipTrackIdRef.current !== currentTrack.id) {
+      pipTrackIdRef.current = currentTrack.id;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.src = currentTrack.highResThumbnail || currentTrack.thumbnail;
+      img.onload = () => {
+        pipThumbRef.current = img;
+      };
+      img.onerror = () => {
+        pipThumbRef.current = null;
+      };
+    }
+  }, [currentTrack]);
+
+  // Keep PiP canvas updated with artwork, title, and live progress bar
+  useEffect(() => {
+    const drawPipFrame = () => {
+      const canvas = document.getElementById('pip-canvas') as HTMLCanvasElement | null;
+      if (!canvas || !currentTrack) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const w = canvas.width;
+      const h = canvas.height;
+
+      const grad = ctx.createLinearGradient(0, 0, w, h);
+      grad.addColorStop(0, '#09090b');
+      grad.addColorStop(1, '#1e1b4b');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+
+      if (pipThumbRef.current) {
+        try {
+          ctx.save();
+          ctx.globalAlpha = 0.35;
+          ctx.drawImage(pipThumbRef.current, 0, 0, w, h);
+          ctx.restore();
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+          ctx.fillRect(0, 0, w, h);
+
+          // Centered cover art
+          const artSize = 160;
+          ctx.drawImage(pipThumbRef.current, 40, (h - artSize) / 2 - 12, artSize, artSize);
+        } catch {
+          // ignore tainted image draw
+        }
+      }
+
+      ctx.fillStyle = '#a78bfa';
+      ctx.font = 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif';
+      ctx.fillText('OBLIVION', 228, 108);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 26px -apple-system, BlinkMacSystemFont, sans-serif';
+      const title = currentTrack.title.length > 26 ? `${currentTrack.title.slice(0, 25)}…` : currentTrack.title;
+      ctx.fillText(title, 228, 148);
+
+      ctx.fillStyle = '#d4d4d8';
+      ctx.font = '20px -apple-system, BlinkMacSystemFont, sans-serif';
+      const artist = currentTrack.artist.length > 30 ? `${currentTrack.artist.slice(0, 29)}…` : currentTrack.artist;
+      ctx.fillText(artist, 228, 184);
+
+      ctx.fillStyle = '#e4e4e7';
+      ctx.font = '16px monospace';
+      ctx.fillText(`${formatTime(currentTime)} / ${formatTime(duration)}`, 228, 224);
+
+      // Progress track
+      const barX = 40;
+      const barY = h - 42;
+      const barW = w - 80;
+      ctx.fillStyle = 'rgba(255,255,255,0.2)';
+      ctx.fillRect(barX, barY, barW, 8);
+      const pct = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
+      ctx.fillStyle = currentAccent.hex || '#8b5cf6';
+      ctx.fillRect(barX, barY, barW * pct, 8);
+    };
+
+    if (isPipActive) {
+      drawPipFrame();
+      pipTimerRef.current = window.setInterval(drawPipFrame, 400);
+    } else if (pipTimerRef.current) {
+      clearInterval(pipTimerRef.current);
+      pipTimerRef.current = null;
+    }
+
+    return () => {
+      if (pipTimerRef.current) {
+        clearInterval(pipTimerRef.current);
+        pipTimerRef.current = null;
+      }
+    };
+  }, [isPipActive, currentTrack, currentTime, duration, currentAccent.hex]);
 
   if (!isFullPlayerOpen || !currentTrack) return null;
 
@@ -84,36 +184,84 @@ export const FullPlayerModal: React.FC = () => {
   };
 
   const handleTogglePiP = async () => {
-    setIsVideoModeActive((prev) => !prev);
     try {
+      let videoEl = document.getElementById('pip-canvas-video') as any;
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
+        setIsPipActive(false);
+        return;
+      }
+      if (videoEl && videoEl.webkitPresentationMode === 'picture-in-picture') {
+        videoEl.webkitSetPresentationMode('inline');
+        setIsPipActive(false);
+        return;
+      }
+
+      let canvas = document.getElementById('pip-canvas') as HTMLCanvasElement | null;
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        canvas.id = 'pip-canvas';
+        canvas.width = 640;
+        canvas.height = 360;
+        canvas.style.position = 'fixed';
+        canvas.style.width = '1px';
+        canvas.style.height = '1px';
+        canvas.style.opacity = '0.001';
+        canvas.style.pointerEvents = 'none';
+        canvas.style.bottom = '0';
+        canvas.style.right = '0';
+        document.body.appendChild(canvas);
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#09090b';
+        ctx.fillRect(0, 0, 640, 360);
+      }
+
+      if (!videoEl) {
+        const stream = (canvas as any).captureStream ? (canvas as any).captureStream(15) : null;
+        if (!stream) {
+          setIsVideoModeActive((prev) => !prev);
+          return;
+        }
+        videoEl = document.createElement('video');
+        videoEl.id = 'pip-canvas-video';
+        videoEl.muted = true;
+        videoEl.playsInline = true;
+        videoEl.setAttribute('playsinline', '');
+        videoEl.setAttribute('webkit-playsinline', '');
+        videoEl.style.position = 'fixed';
+        videoEl.style.width = '2px';
+        videoEl.style.height = '2px';
+        videoEl.style.opacity = '0.001';
+        videoEl.style.pointerEvents = 'none';
+        videoEl.style.bottom = '0';
+        videoEl.style.right = '0';
+        videoEl.srcObject = stream;
+        videoEl.addEventListener('enterpictureinpicture', () => setIsPipActive(true));
+        videoEl.addEventListener('leavepictureinpicture', () => setIsPipActive(false));
+        videoEl.addEventListener('webkitpresentationmodechanged', () => {
+          setIsPipActive(videoEl.webkitPresentationMode === 'picture-in-picture');
+        });
+        document.body.appendChild(videoEl);
+      }
+
+      setIsPipActive(true);
+      await videoEl.play();
+
+      if (typeof videoEl.webkitSupportsPresentationMode === 'function' && videoEl.webkitSupportsPresentationMode('picture-in-picture')) {
+        videoEl.webkitSetPresentationMode('picture-in-picture');
+      } else if (document.pictureInPictureEnabled && typeof videoEl.requestPictureInPicture === 'function') {
+        await videoEl.requestPictureInPicture();
       } else {
-        let videoEl = document.getElementById('pip-canvas-video') as HTMLVideoElement;
-        if (!videoEl) {
-          const canvas = document.createElement('canvas');
-          canvas.width = 640;
-          canvas.height = 360;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.fillStyle = '#000000';
-            ctx.fillRect(0, 0, 640, 360);
-          }
-          const stream = (canvas as any).captureStream ? (canvas as any).captureStream(30) : null;
-          videoEl = document.createElement('video');
-          videoEl.id = 'pip-canvas-video';
-          videoEl.muted = true;
-          videoEl.style.display = 'none';
-          videoEl.srcObject = stream;
-          document.body.appendChild(videoEl);
-        }
-        await videoEl.play();
-        if (document.pictureInPictureEnabled && videoEl.requestPictureInPicture) {
-          await videoEl.requestPictureInPicture();
-        }
+        setIsPipActive(false);
+        setIsVideoModeActive((prev) => !prev);
       }
     } catch (e) {
-      console.log('PiP triggered:', e);
+      console.warn('PiP fallback to inline video mode:', e);
+      setIsPipActive(false);
+      setIsVideoModeActive((prev) => !prev);
     }
   };
 
@@ -173,7 +321,7 @@ export const FullPlayerModal: React.FC = () => {
           {isVideoModeActive ? (
             <div className="relative w-full aspect-video rounded-3xl overflow-hidden shadow-2xl border border-white/10 bg-black">
               <iframe
-                src={`https://www.youtube-nocookie.com/embed/${currentTrack.id}?autoplay=1&controls=1&modestbranding=1&rel=0&playsinline=1`}
+                src={`https://www.youtube-nocookie.com/embed/${currentTrack.id}?autoplay=1&controls=1&modestbranding=1&rel=0&playsinline=1&start=${Math.floor(currentTime)}`}
                 title={currentTrack.title}
                 className="w-full h-full border-0"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -372,11 +520,11 @@ export const FullPlayerModal: React.FC = () => {
             <Download className="w-4 h-4" />
           </button>
 
-          {/* PiP Button (Right next to Share button) */}
+          {/* PiP Button */}
           <button
             onClick={handleTogglePiP}
             className={`p-2.5 rounded-2xl border transition-colors ${
-              isVideoModeActive
+              isPipActive || isVideoModeActive
                 ? `${currentAccent.bgClass} text-white border-transparent shadow-lg`
                 : 'bg-white/5 border-white/10 text-zinc-300 hover:text-white hover:bg-white/10'
             }`}

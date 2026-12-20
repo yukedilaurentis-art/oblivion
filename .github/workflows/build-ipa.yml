@@ -1,229 +1,470 @@
-name: Build iOS IPA & Update AltStore Source
+name: Build iOS Unsigned IPA
 
 on:
-  workflow_dispatch:
   push:
     branches:
       - main
-    paths-ignore:
-      - 'public/source.json'
+      - master
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ipa:
-    name: Build Unsigned IPA & Publish AltStore Source
+    name: Build iOS Unsigned IPA (Capacitor 6)
     runs-on: macos-latest
+
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      COCOAPODS_DISABLE_STATS: "true"
+      APP_NAME: Oblivion
+      BUNDLE_ID: com.app.oblivion
+      IPA_NAME: Oblivion-unsigned.ipa
+      RELEASE_TAG: ios-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '22'
 
-      - name: Read app metadata
-        id: meta
+      - name: Install dependencies (macOS Apple Silicon safe)
         run: |
-          node -e '
-            const fs = require("fs");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const meta = JSON.parse(fs.readFileSync("metadata.json", "utf8"));
-            const appName = (meta.name || pkg.name || "Oblivion").trim();
-            const appSlug = appName.replace(/[^a-zA-Z0-9_-]+/g, "");
-            const bundleId = "com.app." + appName.toLowerCase().replace(/[^a-z0-9]+/g, "");
-            const out = [
-              `app_name=${appName}`,
-              `app_slug=${appSlug}`,
-              `app_version=${pkg.version || "1.0.0"}`,
-              `bundle_id=${bundleId}`,
-            ].join("\n");
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, out + "\n");
-          '
+          rm -rf node_modules package-lock.json
+          npm install --legacy-peer-deps --include=optional
+          if ! node -e "require('rollup')" 2>/dev/null; then
+            echo "Rollup native binary missing; installing platform binary..."
+            ROLLUP_VER=$(node -p "require('./node_modules/rollup/package.json').version")
+            ARCH=$(uname -m)
+            if [ "$ARCH" = "arm64" ]; then
+              PKG="@rollup/rollup-darwin-arm64@${ROLLUP_VER}"
+            else
+              PKG="@rollup/rollup-darwin-x64@${ROLLUP_VER}"
+            fi
+            echo "Installing ${PKG}..."
+            npm install --no-save --legacy-peer-deps "$PKG"
+            node -e "require('rollup')"
+          fi
 
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      - name: Build web app only
+        run: npx vite build
 
-      - name: Build web app
-        run: npm run build
+      - name: Install Capacitor 6 iOS (CI only)
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6
 
-      - name: Initialize & sync Capacitor iOS
+      - name: Ensure CocoaPods is available
+        run: |
+          if ! command -v pod >/dev/null 2>&1 || ! pod --version >/dev/null 2>&1; then
+            echo "Installing CocoaPods via Homebrew..."
+            brew install cocoapods
+          fi
+          pod --version
+
+      - name: Add iOS platform if missing
         run: |
           if [ ! -d "ios" ]; then
             npx cap add ios
           fi
-          npx cap sync ios
 
-      - name: Apply iOS AppIcon and Info.plist settings
+      - name: Patch ios/App/Podfile idempotently
         run: |
-          ICON_DEST="ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png"
-          mkdir -p "$(dirname "$ICON_DEST")"
-          if [ -f "public/icon.svg" ]; then
-            node -e "require('sharp')('public/icon.svg').resize(1024, 1024).flatten({ background: '#000000' }).png().toFile(process.argv[1])" "$ICON_DEST" || sips -z 1024 1024 "public/icon.png" --out "$ICON_DEST"
-          elif [ -f "public/icon.png" ]; then
-            sips -z 1024 1024 "public/icon.png" --out "$ICON_DEST"
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          podfile = pathlib.Path("ios/App/Podfile")
+          if not podfile.exists():
+              raise SystemExit("ERROR: ios/App/Podfile not found")
+
+          text = podfile.read_text(encoding="utf-8")
+
+          # Ensure platform :ios, '15.0'
+          if re.search(r'^\s*#?\s*platform\s+:ios\s*,.*$', text, flags=re.MULTILINE):
+              text = re.sub(
+                  r'^\s*#?\s*platform\s+:ios\s*,.*$',
+                  "platform :ios, '15.0'",
+                  text,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+          else:
+              text = "platform :ios, '15.0'\n" + text
+
+          marker = "# BEGIN_OBLIVION_IOS_PATCH"
+          end_marker = "# END_OBLIVION_IOS_PATCH"
+          snippet = f"""  {marker}
+            installer.pods_project.targets.each do |target|
+              target.build_configurations.each do |config|
+                config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+                config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+                config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+                config.build_settings['EXPANDED_CODE_SIGN_IDENTITY'] = ''
+                config.build_settings['CODE_SIGN_IDENTITY'] = ''
+                config.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
+              end
+            end
+            if installer.respond_to?(:generated_projects)
+              installer.generated_projects.each do |project|
+                project.targets.each do |target|
+                  target.build_configurations.each do |config|
+                    config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+                    config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+                    config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+                    config.build_settings['EXPANDED_CODE_SIGN_IDENTITY'] = ''
+                    config.build_settings['CODE_SIGN_IDENTITY'] = ''
+                    config.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
+                  end
+                end
+              end
+            end
+            {end_marker}"""
+
+          # Remove previous patch block if re-running
+          text = re.sub(
+              rf'\s*{re.escape(marker)}.*?{re.escape(end_marker)}\n?',
+              '\n',
+              text,
+              flags=re.DOTALL,
+          )
+
+          match = re.search(r'^\s*post_install\s+do\s+\|installer\|\s*$', text, flags=re.MULTILINE)
+          if match:
+              # Inject inside the existing post_install block (never add a second one)
+              insert_at = match.end()
+              text = text[:insert_at] + "\n" + snippet + "\n" + text[insert_at:]
+          else:
+              text = text.rstrip() + "\n\npost_install do |installer|\n" + snippet + "\nend\n"
+
+          podfile.write_text(text, encoding="utf-8")
+          print("OK: Podfile patched idempotently (platform 15.0 + single post_install)")
+          PY
+
+      - name: Sync Capacitor iOS
+        run: |
+          if ! npx cap sync ios; then
+            echo "Initial cap sync failed; updating CocoaPods repo and retrying..."
+            (cd ios/App && pod repo update && pod install --repo-update)
+            npx cap sync ios
           fi
 
+      - name: Validate embedded web bundle and config
+        run: |
+          if [ ! -s "ios/App/App/public/index.html" ]; then
+            echo "ERROR: ios/App/App/public/index.html missing or empty"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          cfg_path = pathlib.Path("ios/App/App/capacitor.config.json")
+          if not cfg_path.exists():
+              print("ERROR: ios/App/App/capacitor.config.json not found")
+              sys.exit(1)
+          cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+          server = cfg.get("server") or {}
+          if server.get("url"):
+              print(f"ERROR: remote server.url is forbidden in capacitor.config.json: {server.get('url')}")
+              sys.exit(1)
+          print("OK: iOS assets and capacitor.config.json validated (no remote server.url)")
+          PY
+
+      - name: Configure Info.plist
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
           PLIST="ios/App/App/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName '${{ steps.meta.outputs.app_name }}'" "$PLIST" || \
-            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string '${{ steps.meta.outputs.app_name }}'" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '${{ steps.meta.outputs.app_version }}'" "$PLIST" || true
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion '${{ github.run_number }}'" "$PLIST" || true
+          set_str() {
+            /usr/libexec/PlistBuddy -c "Set :$1 $2" "$PLIST" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :$1 string $2" "$PLIST"
+          }
+          set_bool() {
+            /usr/libexec/PlistBuddy -c "Set :$1 $2" "$PLIST" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :$1 bool $2" "$PLIST"
+          }
+
+          set_str "CFBundleDisplayName" "$APP_NAME"
+          set_str "CFBundleName" "$APP_NAME"
+          set_str "CFBundleIdentifier" "$BUNDLE_ID"
+          set_str "CFBundleShortVersionString" "1.0.${BUILD_NUMBER}"
+          set_str "CFBundleVersion" "${BUILD_NUMBER}"
 
           /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
 
-          /usr/libexec/PlistBuddy -c "Delete :UIStatusBarStyle" "$PLIST" 2>/dev/null || true
-          /usr/libexec/PlistBuddy -c "Add :UIStatusBarStyle string UIStatusBarStyleLightContent" "$PLIST"
+          set_str "NSCameraUsageDescription" "Este app pode usar a câmera para recursos visuais ou captura de imagem escolhida pelo usuário."
+          set_str "NSPhotoLibraryUsageDescription" "Este app acessa sua galeria apenas para selecionar imagens de perfil ou capas de playlist."
+          set_str "NSPhotoLibraryAddUsageDescription" "Este app pode salvar imagens escolhidas por você na sua galeria."
 
-          /usr/libexec/PlistBuddy -c "Delete :ITSAppUsesNonExemptEncryption" "$PLIST" 2>/dev/null || true
-          /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$PLIST"
+          set_bool "UIViewControllerBasedStatusBarAppearance" "true"
+          set_bool "ITSAppUsesNonExemptEncryption" "false"
 
-      - name: Build unsigned iOS app with Xcode
+          plutil -lint "$PLIST"
+
+      - name: Generate AppIcon (1024x1024 RGB) and Contents.json
         run: |
-          if [ -d "ios/App/App.xcworkspace" ]; then
-            TARGET_FLAG="-workspace ios/App/App.xcworkspace"
-          else
-            TARGET_FLAG="-project ios/App/App.xcodeproj"
+          ICON_DIR="ios/App/App/Assets.xcassets/AppIcon.appiconset"
+          mkdir -p "$ICON_DIR"
+          if [ ! -f "public/icon.png" ]; then
+            echo "ERROR: public/icon.png not found"
+            exit 1
           fi
+          rm -f "$ICON_DIR"/*.png
+          sips -s format png -z 1024 1024 "public/icon.png" --out "$ICON_DIR/AppIcon-512@2x.png"
+          sips -g pixelWidth -g pixelHeight -g hasAlpha "$ICON_DIR/AppIcon-512@2x.png"
+          cat > "$ICON_DIR/Contents.json" <<'JSON'
+          {
+            "images": [
+              {
+                "filename": "AppIcon-512@2x.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": {
+              "author": "xcode",
+              "version": 1
+            }
+          }
+          JSON
 
-          xcodebuild $TARGET_FLAG \
+      - name: Replace LaunchScreen.storyboard with clean dark screen
+        run: |
+          mkdir -p "ios/App/App/Base.lproj"
+          cat > "ios/App/App/Base.lproj/LaunchScreen.storyboard" <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="22505" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="01J-lp-oVM">
+              <device id="retina6_12" orientation="portrait" appearance="dark"/>
+              <dependencies>
+                  <deployment identifier="iOS"/>
+                  <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="22504"/>
+                  <capability name="Safe area layout guides" minToolsVersion="9.0"/>
+                  <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
+              </dependencies>
+              <scenes>
+                  <scene sceneID="EHf-IW-A2E">
+                      <objects>
+                          <viewController id="01J-lp-oVM" sceneMemberID="viewController">
+                              <view key="view" contentMode="scaleToFill" id="Ze5-6b-2t3">
+                                  <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                                  <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                  <viewLayoutGuide key="safeArea" id="6Tk-OE-BBY"/>
+                                  <color key="backgroundColor" red="0.0" green="0.0" blue="0.0" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                              </view>
+                          </viewController>
+                          <placeholder placeholderIdentifier="IBFirstResponder" id="iYj-Kq-Ea1" userLabel="First Responder" sceneMemberID="firstResponder"/>
+                      </objects>
+                  </scene>
+              </scenes>
+          </document>
+          XML
+
+      - name: Patch AppDelegate.swift for AVAudioSession playback
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          app_del = pathlib.Path("ios/App/App/AppDelegate.swift")
+          if not app_del.exists():
+              raise SystemExit("ERROR: ios/App/App/AppDelegate.swift not found")
+
+          text = app_del.read_text(encoding="utf-8")
+
+          if "import AVFoundation" not in text:
+              if "import UIKit" in text:
+                  text = text.replace("import UIKit", "import UIKit\nimport AVFoundation", 1)
+              else:
+                  text = "import AVFoundation\n" + text
+
+          marker = "// OBLIVION_AUDIO_SESSION_CONFIG"
+          if marker not in text:
+              helper = f"""
+              {marker}
+              private func configureBackgroundAudioSession() {{
+                  do {{
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+                      try session.setActive(true)
+                  }} catch {{
+                      print("Failed to configure AVAudioSession:", error)
+                  }}
+              }}
+          """
+              # Inject helper just before final closing brace of class AppDelegate
+              last_brace = text.rfind("}")
+              if last_brace == -1:
+                  raise SystemExit("ERROR: Could not find closing brace in AppDelegate.swift")
+              text = text[:last_brace] + helper + "\n" + text[last_brace:]
+
+          call_line = "        configureBackgroundAudioSession()"
+          # Patch didFinishLaunchingWithOptions
+          launch_match = re.search(
+              r'(func\s+application\s*\([^)]*didFinishLaunchingWithOptions[^)]*\)\s*->\s*Bool\s*\{)',
+              text,
+          )
+          if not launch_match:
+              raise SystemExit("ERROR: didFinishLaunchingWithOptions not found in AppDelegate.swift")
+          launch_end = launch_match.end()
+          after_launch = text[launch_end:launch_end + 120]
+          if "configureBackgroundAudioSession()" not in after_launch:
+              text = text[:launch_end] + "\n" + call_line + text[launch_end:]
+
+          # Patch applicationDidBecomeActive
+          active_match = re.search(
+              r'(func\s+applicationDidBecomeActive\s*\([^)]*\)\s*\{)',
+              text,
+          )
+          if not active_match:
+              raise SystemExit("ERROR: applicationDidBecomeActive not found in AppDelegate.swift")
+          active_end = active_match.end()
+          after_active = text[active_end:active_end + 120]
+          if "configureBackgroundAudioSession()" not in after_active:
+              text = text[:active_end] + "\n" + call_line + text[active_end:]
+
+          app_del.write_text(text, encoding="utf-8")
+          print("OK: AppDelegate.swift patched idempotently with AVAudioSession (.playback, .spokenAudio, [.allowBluetoothA2DP])")
+          PY
+          xcrun swiftc -parse ios/App/App/AppDelegate.swift
+
+      - name: Patch ios/App/App.xcodeproj/project.pbxproj
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          pbx = pathlib.Path("ios/App/App.xcodeproj/project.pbxproj")
+          if not pbx.exists():
+              raise SystemExit("ERROR: project.pbxproj not found")
+
+          bundle_id = os.environ["BUNDLE_ID"]
+          app_name = os.environ["APP_NAME"]
+          text = pbx.read_text(encoding="utf-8")
+
+          text = re.sub(
+              r'PRODUCT_BUNDLE_IDENTIFIER\s*=\s*[^;]+;',
+              f'PRODUCT_BUNDLE_IDENTIFIER = {bundle_id};',
+              text,
+          )
+          text = re.sub(
+              r'PRODUCT_NAME\s*=\s*[^;]+;',
+              f'PRODUCT_NAME = "{app_name}";',
+              text,
+          )
+          text = re.sub(
+              r'IPHONEOS_DEPLOYMENT_TARGET\s*=\s*[^;]+;',
+              'IPHONEOS_DEPLOYMENT_TARGET = 15.0;',
+              text,
+          )
+          if 'ENABLE_USER_SCRIPT_SANDBOXING' in text:
+              text = re.sub(
+                  r'ENABLE_USER_SCRIPT_SANDBOXING\s*=\s*[^;]+;',
+                  'ENABLE_USER_SCRIPT_SANDBOXING = NO;',
+                  text,
+              )
+          else:
+              text = re.sub(
+                  r'(IPHONEOS_DEPLOYMENT_TARGET\s*=\s*15\.0;)',
+                  r'\1\n\t\t\t\tENABLE_USER_SCRIPT_SANDBOXING = NO;',
+                  text,
+              )
+
+          pbx.write_text(text, encoding="utf-8")
+          print(f"OK: project.pbxproj patched (bundle={bundle_id}, product={app_name}, target=15.0, sandboxing=NO)")
+          PY
+
+      - name: Build unsigned iOS app with xcodebuild
+        run: |
+          xcodebuild \
+            -workspace ios/App/App.xcworkspace \
             -scheme App \
             -configuration Release \
             -sdk iphoneos \
-            -derivedDataPath build \
-            PRODUCT_BUNDLE_IDENTIFIER="${{ steps.meta.outputs.bundle_id }}" \
-            MARKETING_VERSION="${{ steps.meta.outputs.app_version }}" \
-            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
-            CODE_SIGN_STYLE=Manual \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            PROVISIONING_PROFILE_SPECIFIER="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
             clean build
 
-      - name: Package IPA & compute metadata
-        id: ipa
+      - name: Package unsigned IPA with ditto and validate
         run: |
-          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP_PATH" ]; then
-            echo "No .app bundle found in Release-iphoneos!"
+          APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Built .app bundle not found in Release-iphoneos"
             exit 1
           fi
 
-          rm -rf Payload "${{ steps.meta.outputs.app_slug }}.ipa"
-          mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
-          zip -qry "${{ steps.meta.outputs.app_slug }}.ipa" Payload
+          rm -rf ipa_stage "$IPA_NAME"
+          mkdir -p ipa_stage/Payload
+          ditto "$APP_PATH" "ipa_stage/Payload/${APP_NAME}.app"
 
-          IPA_FILE="${{ steps.meta.outputs.app_slug }}.ipa"
-          IPA_SIZE=$(stat -f%z "$IPA_FILE")
-          IPA_SHA256=$(shasum -a 256 "$IPA_FILE" | awk '{print $1}')
+          STAGED_APP="ipa_stage/Payload/${APP_NAME}.app"
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${STAGED_APP}/Info.plist")
+          if [ -z "$EXEC_NAME" ] || [ ! -x "${STAGED_APP}/${EXEC_NAME}" ]; then
+            echo "ERROR: Executable '${EXEC_NAME}' missing or not executable inside ${STAGED_APP}"
+            exit 1
+          fi
+          if [ ! -s "${STAGED_APP}/public/index.html" ]; then
+            echo "ERROR: ${STAGED_APP}/public/index.html missing or empty"
+            exit 1
+          fi
 
-          echo "ipa_file=$IPA_FILE" >> "$GITHUB_OUTPUT"
-          echo "ipa_size=$IPA_SIZE" >> "$GITHUB_OUTPUT"
-          echo "ipa_sha256=$IPA_SHA256" >> "$GITHUB_OUTPUT"
-          echo "Built $IPA_FILE ($IPA_SIZE bytes, sha256: $IPA_SHA256)"
+          (cd ipa_stage && zip -qry "../${IPA_NAME}" Payload)
+          ls -lh "$IPA_NAME"
 
-      - name: Create GitHub Release with IPA
-        id: release
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.IPA_NAME }}
+          path: ${{ env.IPA_NAME }}
+          if-no-files-found: error
+
+      - name: Publish to fixed GitHub Release (ios-latest)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="v${{ steps.meta.outputs.app_version }}-build.${{ github.run_number }}"
-          IPA_FILE="${{ steps.ipa.outputs.ipa_file }}"
-
-          gh release create "$TAG" "$IPA_FILE" \
-            --title "${{ steps.meta.outputs.app_name }} v${{ steps.meta.outputs.app_version }} (Build ${{ github.run_number }})" \
-            --notes "Build iOS automático para instalação via AltStore.\n\n- **Arquivo:** \`$IPA_FILE\`\n- **Tamanho:** ${{ steps.ipa.outputs.ipa_size }} bytes\n- **SHA-256:** \`${{ steps.ipa.outputs.ipa_sha256 }}\`" \
-            --latest
-
-          DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${IPA_FILE}"
-          echo "download_url=$DOWNLOAD_URL" >> "$GITHUB_OUTPUT"
-
-      - name: Update public/source.json & commit
-        env:
-          APP_NAME: ${{ steps.meta.outputs.app_name }}
-          APP_VERSION: ${{ steps.meta.outputs.app_version }}
-          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
           BUILD_NUMBER: ${{ github.run_number }}
-          DOWNLOAD_URL: ${{ steps.release.outputs.download_url }}
-          IPA_SIZE: ${{ steps.ipa.outputs.ipa_size }}
-          IPA_SHA256: ${{ steps.ipa.outputs.ipa_sha256 }}
-          REPO: ${{ github.repository }}
-          BRANCH: ${{ github.ref_name }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin "$BRANCH" || true
-
-          node -e '
-            const fs = require("fs");
-            const meta = JSON.parse(fs.readFileSync("metadata.json", "utf8"));
-            const branch = process.env.BRANCH || "main";
-            const repo = process.env.REPO;
-            const rawBase = `https://raw.githubusercontent.com/${repo}/${branch}/public`;
-            const sourceURL = `${rawBase}/source.json`;
-            const iconURL = `${rawBase}/icon.png`;
-
-            let source = {};
-            try {
-              source = JSON.parse(fs.readFileSync("public/source.json", "utf8"));
-            } catch {}
-
-            const existingApp = Array.isArray(source.apps) && source.apps[0] ? source.apps[0] : {};
-            const existingVersions = Array.isArray(existingApp.versions)
-              ? existingApp.versions.filter((v) => v && Number(v.size) > 0 && v.buildVersion !== String(process.env.BUILD_NUMBER))
-              : [];
-
-            const newVersion = {
-              version: process.env.APP_VERSION,
-              buildVersion: String(process.env.BUILD_NUMBER),
-              date: new Date().toISOString(),
-              localizedDescription: `Compilação automática iOS v${process.env.APP_VERSION} (Build ${process.env.BUILD_NUMBER}).`,
-              downloadURL: process.env.DOWNLOAD_URL,
-              size: Number(process.env.IPA_SIZE),
-              sha256: process.env.IPA_SHA256,
-              minOSVersion: "16.0",
-            };
-
-            const updated = {
-              name: process.env.APP_NAME,
-              identifier: `${process.env.BUNDLE_ID}.source`,
-              subtitle: existingApp.subtitle || "Música e áudio em segundo plano",
-              description: meta.description || source.description || "",
-              iconURL,
-              sourceURL,
-              apps: [
-                {
-                  name: process.env.APP_NAME,
-                  bundleIdentifier: process.env.BUNDLE_ID,
-                  developerName: process.env.APP_NAME,
-                  subtitle: existingApp.subtitle || "Música, vídeos e áudio em segundo plano",
-                  localizedDescription: meta.description || existingApp.localizedDescription || "",
-                  iconURL,
-                  tintColor: existingApp.tintColor || "#7C3AED",
-                  category: existingApp.category || "entertainment",
-                  screenshots: Array.isArray(existingApp.screenshots) ? existingApp.screenshots : [],
-                  versions: [newVersion, ...existingVersions].slice(0, 10),
-                  appPermissions: existingApp.appPermissions || {
-                    entitlements: [],
-                    privacy: {},
-                  },
-                },
-              ],
-            };
-
-            fs.writeFileSync("public/source.json", JSON.stringify(updated, null, 2) + "\n");
-          '
-
-          git add public/source.json
-          git commit -m "chore: update AltStore source.json for v${{ steps.meta.outputs.app_version }} (build ${{ github.run_number }}) [skip ci]"
-          git push origin "HEAD:${BRANCH}"
+          NOTES="Build iOS unsigned automático v1.0.${BUILD_NUMBER} (Capacitor 6, 100% embutido)."
+          attempt=1
+          max_attempts=3
+          while [ "$attempt" -le "$max_attempts" ]; do
+            echo "Release upload attempt ${attempt}/${max_attempts}..."
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              if gh release upload "$RELEASE_TAG" "$IPA_NAME" --clobber && \
+                 gh release edit "$RELEASE_TAG" --title "${APP_NAME} iOS Latest (v1.0.${BUILD_NUMBER})" --notes "$NOTES"; then
+                echo "Updated release ${RELEASE_TAG} successfully."
+                exit 0
+              fi
+            else
+              if gh release create "$RELEASE_TAG" "$IPA_NAME" \
+                 --title "${APP_NAME} iOS Latest (v1.0.${BUILD_NUMBER})" \
+                 --notes "$NOTES" \
+                 --latest=false; then
+                echo "Created release ${RELEASE_TAG} successfully."
+                exit 0
+              fi
+            fi
+            echo "Attempt ${attempt} failed, retrying in 5s..."
+            sleep 5
+            attempt=$((attempt + 1))
+          done
+          echo "ERROR: Failed to publish iOS release after ${max_attempts} attempts."
+          exit 1

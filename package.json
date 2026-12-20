@@ -14,9 +14,6 @@
     "cap:open:ios": "npx cap open ios"
   },
   "dependencies": {
-    "@capacitor/cli": "^9.2.0",
-    "@capacitor/core": "^9.2.0",
-    "@capacitor/ios": "^9.2.0",
     "@types/express": "^5.0.6",
     "esbuild": "^0.28.1",
     "express": "^5.2.1",

@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { X, Play, Check, Plus, UserCheck, UserPlus, Sparkles, Clock } from 'lucide-react';
 import { Track, Channel } from '../../types/player';
 import { useAudio } from '../../context/AudioContext';
+import { isCapacitorNative } from '../../utils/native';
+import { searchYouTubeOnline } from '../../utils/youtube';
 
 interface ChannelModalProps {
   channelName: string | null;
@@ -21,32 +23,45 @@ export const ChannelModal: React.FC<ChannelModalProps> = ({ channelName, isOpen,
     let isMounted = true;
     setLoading(true);
 
-    fetch(`/api/channel?name=${encodeURIComponent(channelName)}`)
-      .then((res) => res.json())
-      .then((data) => {
+    const fallbackChannel: Channel = {
+      id: channelName,
+      name: channelName,
+      avatar: `https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop`,
+      subscribers: 'Criador no YouTube',
+    };
+
+    const loadChannel = async () => {
+      if (isCapacitorNative()) {
+        const tracks = await searchYouTubeOnline(`${channelName} canal`, 20);
         if (!isMounted) return;
-        if (data && data.channel) {
-          setChannelData(data.channel);
-          setVideos(data.videos || []);
-        } else {
-          setChannelData({
-            id: channelName,
-            name: channelName,
-            avatar: `https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop`,
-            subscribers: 'Criador no YouTube',
-          });
-          setVideos([]);
-        }
-      })
+        const firstTrack = tracks[0];
+        setChannelData({
+          id: channelName,
+          name: firstTrack?.artist || channelName,
+          avatar: firstTrack?.thumbnail || fallbackChannel.avatar,
+          subscribers: 'Canal Verificado • YouTube',
+        });
+        setVideos(tracks);
+        return;
+      }
+
+      const res = await fetch(`/api/channel?name=${encodeURIComponent(channelName)}`);
+      const data = await res.json();
+      if (!isMounted) return;
+      if (data && data.channel) {
+        setChannelData(data.channel);
+        setVideos(data.videos || []);
+      } else {
+        setChannelData(fallbackChannel);
+        setVideos([]);
+      }
+    };
+
+    loadChannel()
       .catch((err) => {
         console.error('Error loading channel:', err);
         if (isMounted) {
-          setChannelData({
-            id: channelName,
-            name: channelName,
-            avatar: `https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop`,
-            subscribers: 'Criador no YouTube',
-          });
+          setChannelData(fallbackChannel);
         }
       })
       .finally(() => {

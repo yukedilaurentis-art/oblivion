@@ -1,0 +1,165 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build Android APK (Capacitor 6)
+    runs-on: ubuntu-latest
+
+    env:
+      APP_NAME: Oblivion
+      APK_NAME: Oblivion-Reader.apk
+      RELEASE_TAG: android-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Install Capacitor 6 Android (CI only)
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+      - name: Add and sync Android platform
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Validate embedded web bundle and config
+        run: |
+          if [ ! -s "android/app/src/main/assets/public/index.html" ]; then
+            echo "ERROR: android/app/src/main/assets/public/index.html missing or empty"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          cfg_path = pathlib.Path("android/app/src/main/assets/capacitor.config.json")
+          if not cfg_path.exists():
+              print("ERROR: capacitor.config.json not found")
+              sys.exit(1)
+          cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+          server = cfg.get("server") or {}
+          if server.get("url"):
+              print(f"ERROR: remote server.url is forbidden in capacitor.config.json: {server.get('url')}")
+              sys.exit(1)
+          print("OK: Android assets and capacitor.config.json validated (no remote server.url)")
+          PY
+
+      - name: Update Android versionCode and versionName
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          build_num = os.environ["BUILD_NUMBER"]
+          gradle_path = pathlib.Path("android/app/build.gradle")
+          content = gradle_path.read_text(encoding="utf-8")
+
+          content, c1 = re.subn(
+              r'(\bversionCode\s+)\d+',
+              rf'\g<1>{build_num}',
+              content,
+              count=1,
+          )
+          content, c2 = re.subn(
+              r'(\bversionName\s+)"[^"]*"',
+              rf'\g<1>"1.0.{build_num}"',
+              content,
+              count=1,
+          )
+          if c1 == 0 or c2 == 0:
+              raise SystemExit(f"Failed to patch build.gradle (versionCode={c1}, versionName={c2})")
+          gradle_path.write_text(content, encoding="utf-8")
+          print(f"Patched android/app/build.gradle: versionCode={build_num}, versionName=1.0.{build_num}")
+          PY
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Stage final APK
+        run: |
+          APK_SRC=$(find android/app/build/outputs/apk/debug -maxdepth 2 -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ] || [ ! -s "$APK_SRC" ]; then
+            echo "ERROR: Built APK not found or empty"
+            exit 1
+          fi
+          cp "$APK_SRC" "$APK_NAME"
+          ls -lh "$APK_NAME"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.APK_NAME }}
+          path: ${{ env.APK_NAME }}
+          if-no-files-found: error
+
+      - name: Publish to fixed GitHub Release (android-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          NOTES="Build Android automático v1.0.${BUILD_NUMBER} (Capacitor 6, 100% embutido)."
+          attempt=1
+          max_attempts=3
+          while [ "$attempt" -le "$max_attempts" ]; do
+            echo "Release upload attempt ${attempt}/${max_attempts}..."
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              if gh release upload "$RELEASE_TAG" "$APK_NAME" --clobber && \
+                 gh release edit "$RELEASE_TAG" --title "${APP_NAME} Android Latest (v1.0.${BUILD_NUMBER})" --notes "$NOTES"; then
+                echo "Updated release ${RELEASE_TAG} successfully."
+                exit 0
+              fi
+            else
+              if gh release create "$RELEASE_TAG" "$APK_NAME" \
+                 --title "${APP_NAME} Android Latest (v1.0.${BUILD_NUMBER})" \
+                 --notes "$NOTES" \
+                 --latest=false; then
+                echo "Created release ${RELEASE_TAG} successfully."
+                exit 0
+              fi
+            fi
+            echo "Attempt ${attempt} failed, retrying in 5s..."
+            sleep 5
+            attempt=$((attempt + 1))
+          done
+          echo "ERROR: Failed to publish Android release after ${max_attempts} attempts."
+          exit 1

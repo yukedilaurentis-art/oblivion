@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { Track, Playlist, ThemeSettings, ThemeMode, AccentColorOption, HistoryItem, Channel } from '../types/player';
 import { CURATED_TRACKS } from '../data/curatedTracks';
 import { extractYouTubeId, getYouTubeThumbnail, searchYouTubeOnline } from '../utils/youtube';
+import { isCapacitorNative } from '../utils/native';
 import { ChannelModal } from '../components/modals/ChannelModal';
 
 export const ACCENT_COLORS: AccentColorOption[] = [
@@ -213,6 +214,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(200);
+  const currentTimeRef = useRef<number>(0);
+  const durationRef = useRef<number>(200);
+  currentTimeRef.current = currentTime;
+  durationRef.current = duration;
   const [volume, setVolumeState] = useState<number>(85);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [playbackRate, setPlaybackRateState] = useState<number>(1.0);
@@ -236,6 +241,47 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const historyCategories = Array.from(new Set(history.map((h) => h.track.category).filter(Boolean))).slice(0, 5);
       const historyTags = Array.from(new Set(history.flatMap((h) => h.track.tags || []).filter(Boolean))).slice(0, 5);
       const excludeIds = history.map((h) => h.track.id);
+
+      if (isCapacitorNative()) {
+        const excludeSet = new Set(excludeIds);
+        const mainArtist = historyArtists[0] || '';
+        const mainCategory = historyCategories[0] || historyTags[0] || 'música';
+        const paraVoceQuery = mainArtist
+          ? `${mainArtist} musicas parecidas`
+          : `${mainCategory} em alta brasil 2026`;
+
+        const sectionQueries: Array<{ key: string; query: string }> = [
+          { key: 'topBrasil', query: mainArtist ? `${mainArtist} semelhantes` : 'música em alta brasil 2026' },
+          { key: 'terror', query: 'lenda urbana historia de terror creepypasta relatos assustadores' },
+          { key: 'humorLives', query: 'orochidois t3ddy live gravada gameplay humor cortes' },
+          { key: 'podcast', query: 'podcast brasil true crime entrevista completo' },
+          { key: 'relax', query: 'asmr portugues chuva relaxamento sono' },
+          { key: 'sertanejo', query: 'sertanejo pagode ao vivo 2026' },
+          { key: 'popHits', query: 'pop hits eletronica 2026' },
+        ];
+
+        const [paraVoceRaw, ...sectionResults] = await Promise.all([
+          searchYouTubeOnline(paraVoceQuery, 16),
+          ...sectionQueries.map((s) =>
+            searchYouTubeOnline(s.query, 12).then((tracks) => ({
+              key: s.key,
+              tracks: tracks.filter((t) => t.id && !excludeSet.has(t.id)),
+            }))
+          ),
+        ]);
+
+        const sectionData: HomeOverviewData['sections'] = {};
+        sectionResults.forEach((entry) => {
+          sectionData[entry.key] = entry.tracks;
+        });
+
+        setHomeOverviewData({
+          paraVoce: paraVoceRaw.filter((t) => t.id && !excludeSet.has(t.id)),
+          sections: sectionData,
+        });
+        setIsHomeLoaded(true);
+        return;
+      }
 
       const params = new URLSearchParams();
       if (historyArtists.length > 0) params.append('artists', historyArtists.join(','));
@@ -619,11 +665,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
         navigator.mediaSession.setActionHandler('seekbackward', (details) => {
           const skip = details.seekOffset || 10;
-          seek(Math.max(0, currentTime - skip));
+          seek(Math.max(0, currentTimeRef.current - skip));
         });
         navigator.mediaSession.setActionHandler('seekforward', (details) => {
           const skip = details.seekOffset || 10;
-          seek(Math.min(duration, currentTime + skip));
+          seek(Math.min(durationRef.current, currentTimeRef.current + skip));
         });
         navigator.mediaSession.setActionHandler('stop', () => {
           if (isPlaying) togglePlayPause();
@@ -632,7 +678,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         console.warn('MediaSession sync notice:', e);
       }
     }
-  }, [currentTrack, isPlaying, togglePlayPause, previousTrack, nextTrack, seek, currentTime, duration]);
+  }, [currentTrack, isPlaying, togglePlayPause, previousTrack, nextTrack, seek]);
 
   // Sync MediaSession position state for native lockscreen scrubbers
   useEffect(() => {

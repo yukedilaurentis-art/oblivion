@@ -1,6 +1,4 @@
-import type { CapacitorConfig } from '@capacitor/cli';
-
-const config: CapacitorConfig = {
+const config = {
   appId: 'com.app.oblivion',
   appName: 'Oblivion',
   webDir: 'dist',
@@ -11,9 +9,9 @@ const config: CapacitorConfig = {
     scrollEnabled: true,
   },
   server: {
+    hostname: 'localhost',
     androidScheme: 'https',
     iosScheme: 'capacitor',
-    allowNavigation: ['*'],
   },
 };
 

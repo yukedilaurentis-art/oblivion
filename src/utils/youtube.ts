@@ -1,5 +1,6 @@
 import { Track } from '../types/player';
 import { CURATED_TRACKS } from '../data/curatedTracks';
+import { isCapacitorNative } from './native';
 
 /**
  * Extracts a YouTube Video ID from various URL formats or returns the string if already an ID.
@@ -89,28 +90,30 @@ export async function searchYouTubeOnline(query: string, limit: number = 30): Pr
       t.tags?.some((tag) => tag.toLowerCase().includes(qLower))
   );
 
-  // First try local backend Express API powered by yt-search
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-    const apiRes = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal });
-    clearTimeout(timeoutId);
+  // First try local backend Express API powered by yt-search (web only)
+  if (!isCapacitorNative()) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4000);
+      const apiRes = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal });
+      clearTimeout(timeoutId);
 
-    if (apiRes.ok) {
-      const data = await apiRes.json();
-      if (data && Array.isArray(data.videos) && data.videos.length > 0) {
-        const serverTracks: Track[] = data.videos.slice(0, limit);
-        const combined = [...curatedMatches];
-        serverTracks.forEach((st) => {
-          if (!combined.some((c) => c.id === st.id)) {
-            combined.push(st);
-          }
-        });
-        return combined;
+      if (apiRes.ok) {
+        const data = await apiRes.json();
+        if (data && Array.isArray(data.videos) && data.videos.length > 0) {
+          const serverTracks: Track[] = data.videos.slice(0, limit);
+          const combined = [...curatedMatches];
+          serverTracks.forEach((st) => {
+            if (!combined.some((c) => c.id === st.id)) {
+              combined.push(st);
+            }
+          });
+          return combined;
+        }
       }
+    } catch (err) {
+      // Fallback to Invidious / Piped if server API fails or times out
     }
-  } catch (err) {
-    // Fallback to Invidious / Piped if server API fails or times out
   }
 
   const invidiousInstances = [
@@ -271,20 +274,22 @@ export async function searchYouTubeOnline(query: string, limit: number = 30): Pr
  * Fetch video details by YouTube ID via Invidious/Piped API
  */
 export async function fetchVideoDetailsById(videoId: string): Promise<Track | null> {
-  // Try backend server endpoint
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3000);
-    const apiRes = await fetch(`/api/video/${videoId}`, { signal: controller.signal });
-    clearTimeout(timeoutId);
-    if (apiRes.ok) {
-      const data = await apiRes.json();
-      if (data && data.id) {
-        return data;
+  // Try backend server endpoint (web only)
+  if (!isCapacitorNative()) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3000);
+      const apiRes = await fetch(`/api/video/${videoId}`, { signal: controller.signal });
+      clearTimeout(timeoutId);
+      if (apiRes.ok) {
+        const data = await apiRes.json();
+        if (data && data.id) {
+          return data;
+        }
       }
+    } catch (e) {
+      // ignore
     }
-  } catch (e) {
-    // ignore
   }
 
   const invidiousEndpoints = [
