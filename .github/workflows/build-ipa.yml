@@ -6,6 +6,16 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'GitHub Actions macOS runner'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
 
 permissions:
   contents: write
@@ -17,7 +27,7 @@ concurrency:
 jobs:
   build-ipa:
     name: Build iOS Unsigned IPA (Capacitor 6)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 40
 
     env:
@@ -37,6 +47,13 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: '22'
+
+      - name: Show build environment
+        run: |
+          uname -a
+          xcodebuild -version
+          node -v
+          npm -v
 
       - name: Install dependencies (macOS Apple Silicon safe)
         run: |
@@ -193,12 +210,12 @@ jobs:
           set -euo pipefail
           PLIST="ios/App/App/Info.plist"
           set_str() {
-            /usr/libexec/PlistBuddy -c "Set :$1 $2" "$PLIST" 2>/dev/null || \
-              /usr/libexec/PlistBuddy -c "Add :$1 string $2" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :$1" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :$1 string $2" "$PLIST"
           }
           set_bool() {
-            /usr/libexec/PlistBuddy -c "Set :$1 $2" "$PLIST" 2>/dev/null || \
-              /usr/libexec/PlistBuddy -c "Add :$1 bool $2" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :$1" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :$1 bool $2" "$PLIST"
           }
 
           set_str "CFBundleDisplayName" "$APP_NAME"
@@ -211,9 +228,9 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
 
-          set_str "NSCameraUsageDescription" "Este app pode usar a câmera para recursos visuais ou captura de imagem escolhida pelo usuário."
+          set_str "NSCameraUsageDescription" "Este app pode usar a camera para recursos visuais ou captura de imagem escolhida pelo usuario."
           set_str "NSPhotoLibraryUsageDescription" "Este app acessa sua galeria apenas para selecionar imagens de perfil ou capas de playlist."
-          set_str "NSPhotoLibraryAddUsageDescription" "Este app pode salvar imagens escolhidas por você na sua galeria."
+          set_str "NSPhotoLibraryAddUsageDescription" "Este app pode salvar imagens escolhidas por voce na sua galeria."
 
           set_bool "UIViewControllerBasedStatusBarAppearance" "true"
           set_bool "ITSAppUsesNonExemptEncryption" "false"
