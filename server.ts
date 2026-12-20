@@ -113,20 +113,47 @@ async function startServer() {
     }
   });
 
-  // Home overview endpoint with parallel searches and history personalization
+  const homeSearchCache = new Map<string, { videos: any[]; ts: number }>();
+  const homeOverviewResponseCache = new Map<string, { payload: any; ts: number }>();
+
+  // Home overview endpoint with parallel searches, caching, timeouts, and history personalization
   app.get("/api/home-overview", async (req, res) => {
     try {
       const historyArtists = (req.query.artists as string || "").split(",").map((s) => s.trim()).filter(Boolean);
       const historyCategories = (req.query.categories as string || "").split(",").map((s) => s.trim()).filter(Boolean);
       const historyTags = (req.query.tags as string || "").split(",").map((s) => s.trim()).filter(Boolean);
       const excludeIds = new Set((req.query.exclude as string || "").split(",").map((s) => s.trim()).filter(Boolean));
+      const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
+
+      const overviewKey = JSON.stringify({
+        a: historyArtists.slice(0, 3),
+        c: historyCategories.slice(0, 2),
+        t: historyTags.slice(0, 2),
+      });
+
+      const cachedOverview = homeOverviewResponseCache.get(overviewKey);
+      if (!forceRefresh && cachedOverview && Date.now() - cachedOverview.ts < 3 * 60 * 1000) {
+        return res.json(cachedOverview.payload);
+      }
 
       const safeSearch = async (query: string) => {
+        const key = query.toLowerCase().trim();
+        const cached = homeSearchCache.get(key);
+        if (!forceRefresh && cached && Date.now() - cached.ts < 5 * 60 * 1000) {
+          return cached.videos;
+        }
         try {
-          const r = await ytSearch(query);
-          return r.videos || [];
+          const timeoutPromise = new Promise<any>((resolve) =>
+            setTimeout(() => resolve({ videos: [] }), 4000)
+          );
+          const r: any = await Promise.race([ytSearch(query), timeoutPromise]);
+          const videos = r?.videos || [];
+          if (videos.length > 0) {
+            homeSearchCache.set(key, { videos, ts: Date.now() });
+          }
+          return videos;
         } catch {
-          return [];
+          return cached?.videos || [];
         }
       };
 
@@ -154,21 +181,18 @@ async function startServer() {
 
         const personalizedQueries = [
           mainArtist ? `${mainArtist} musicas parecidas 2026` : `${mainCategory} recomendados`,
-          secondaryArtist ? `${secondaryArtist} sucessos ao vivo` : `${mainCategory} tendencias`,
-          mainArtist ? `${mainArtist} e artistas semelhantes` : `${mainCategory} lancamentos`,
+          secondaryArtist ? `${secondaryArtist} sucessos` : `${mainCategory} tendencias`,
         ];
 
         paraVocePromise = Promise.all(personalizedQueries.map((q) => safeSearch(q)))
           .then((results) => {
             const flat = results.flat();
-            // Filter out already watched video IDs
             const filtered = flat.filter((v) => v.videoId && !excludeIds.has(v.videoId));
-            // Remove internal duplicates
             const unique = Array.from(new Map(filtered.map((v) => [v.videoId, v])).values());
             return unique.slice(0, 16).map((v) => mapVideo(v, "Para Você"));
           });
       } else {
-        // User HAS NO watch history -> randomized, diverse mix of queries (never static defaults)
+        // User HAS NO watch history -> randomized, diverse mix of queries
         const randomQueriesPool = [
           "música popular brasileira 2026",
           "pop internacional hits 2026",
@@ -180,7 +204,7 @@ async function startServer() {
           "eletronica festival hits 2026",
         ];
         const shuffledPool = [...randomQueriesPool].sort(() => Math.random() - 0.5);
-        const selectedQuery = shuffledPool.slice(0, 3).join(" ");
+        const selectedQuery = shuffledPool.slice(0, 2).join(" ");
 
         paraVocePromise = safeSearch(selectedQuery)
           .then((videos) => {
@@ -223,10 +247,15 @@ async function startServer() {
         }
       });
 
-      res.json({
+      const payload = {
         paraVoce: paraVoceVideos,
         sections: sectionData,
-      });
+      };
+      if (paraVoceVideos.length > 0) {
+        homeOverviewResponseCache.set(overviewKey, { payload, ts: Date.now() });
+      }
+
+      res.json(payload);
     } catch (error) {
       console.error("Erro nas recomendações /api/home-overview:", error);
       res.status(500).json({ error: "Falha ao carregar recomendações" });
@@ -257,6 +286,222 @@ async function startServer() {
     } catch (err) {
       console.error("Error in /api/video:", err);
       res.status(500).json({ error: "Failed to fetch video details" });
+    }
+  });
+
+  const channelIdCache = new Map<string, string>([
+    ["david herick", "UCNlcluPNFEgyU-3lRisBXcg"],
+  ]);
+
+  const formatRelativePt = (isoDate?: string): string => {
+    if (!isoDate) return "Recente";
+    const ts = Date.parse(isoDate);
+    if (isNaN(ts)) return "Recente";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 3600) {
+      const mins = Math.max(1, Math.floor(diffSec / 60));
+      return `Há ${mins} min`;
+    }
+    if (diffSec < 86400) {
+      const hrs = Math.floor(diffSec / 3600);
+      return hrs === 1 ? "Há 1 hora" : `Há ${hrs} horas`;
+    }
+    const days = Math.floor(diffSec / 86400);
+    if (days === 1) return "Há 1 dia";
+    if (days < 7) return `Há ${days} dias`;
+    const weeks = Math.floor(days / 7);
+    if (weeks < 5) return weeks === 1 ? "Há 1 semana" : `Há ${weeks} semanas`;
+    const months = Math.floor(days / 30);
+    return months <= 1 ? "Há 1 mês" : `Há ${months} meses`;
+  };
+
+  const decodeXml = (str: string) =>
+    str
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'");
+
+  async function resolveChannelIdByName(channelName: string): Promise<string | null> {
+    const key = channelName.trim().toLowerCase();
+    if (!key) return null;
+    const cached = channelIdCache.get(key);
+    if (cached) return cached;
+
+    try {
+      const r = await ytSearch(channelName);
+      const channels = r.channels || [];
+      const exact = channels.find(
+        (c: any) =>
+          typeof c?.id === "string" &&
+          c.id.startsWith("UC") &&
+          (c.name || "").toLowerCase() === key
+      );
+      const firstChannel = channels.find(
+        (c: any) => typeof c?.id === "string" && c.id.startsWith("UC")
+      );
+      const resolved = exact?.id || firstChannel?.id;
+      if (resolved) {
+        channelIdCache.set(key, resolved);
+        return resolved;
+      }
+
+      const authorUrl = r.videos?.[0]?.author?.url;
+      if (typeof authorUrl === "string" && authorUrl.startsWith("http")) {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 3500);
+        const pageRes = await fetch(authorUrl, {
+          headers: { "User-Agent": "Mozilla/5.0" },
+          signal: controller.signal,
+        });
+        clearTimeout(tid);
+        if (pageRes.ok) {
+          const html = await pageRes.text();
+          const m =
+            html.match(/"externalId"\s*:\s*"(UC[a-zA-Z0-9_-]{22})"/) ||
+            html.match(/"channelId"\s*:\s*"(UC[a-zA-Z0-9_-]{22})"/);
+          if (m?.[1]) {
+            channelIdCache.set(key, m[1]);
+            return m[1];
+          }
+        }
+      }
+    } catch {
+      // fallback below
+    }
+    return null;
+  }
+
+  async function fetchLatestVideoForChannel(channelName: string) {
+    const channelId = await resolveChannelIdByName(channelName);
+    if (channelId) {
+      try {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 5000);
+        const feedRes = await fetch(
+          `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`,
+          {
+            headers: {
+              "Cache-Control": "no-cache",
+              "User-Agent": "Mozilla/5.0",
+            },
+            signal: controller.signal,
+          }
+        );
+        clearTimeout(tid);
+
+        if (feedRes.ok) {
+          const xml = await feedRes.text();
+          const feedAuthor = xml.match(/<author>\s*<name>([^<]+)<\/name>/)?.[1]?.trim();
+          const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/);
+          if (entryMatch) {
+            const entry = entryMatch[1];
+            const videoId = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1]?.trim();
+            const titleRaw = entry.match(/<title>([^<]+)<\/title>/)?.[1]?.trim();
+            const published = entry.match(/<published>([^<]+)<\/published>/)?.[1]?.trim();
+            const viewsRaw = entry.match(/views="(\d+)"/)?.[1];
+
+            if (videoId) {
+              let duration = 0;
+              let durationFormatted = "";
+              try {
+                const meta = await Promise.race([
+                  ytSearch({ videoId }),
+                  new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+                ]);
+                if (meta && typeof (meta as any).seconds === "number" && (meta as any).seconds > 0) {
+                  duration = (meta as any).seconds;
+                  durationFormatted = (meta as any).timestamp || "";
+                }
+              } catch {
+                // optional
+              }
+
+              return {
+                id: videoId,
+                title: decodeXml(titleRaw || `Novo vídeo de ${feedAuthor || channelName}`),
+                artist: decodeXml(feedAuthor || channelName),
+                duration,
+                durationFormatted,
+                thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                highResThumbnail: `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
+                category: "Recentes",
+                tags: [channelName, "Recentes"],
+                playsCount: viewsRaw ? parseInt(viewsRaw, 10) : 0,
+                publishedAt: published,
+                publishedAgo: formatRelativePt(published),
+              };
+            }
+          }
+        }
+      } catch (err) {
+        console.warn(`RSS lookup failed for ${channelName}, falling back to yt-search:`, err);
+      }
+    }
+
+    const r = await ytSearch(channelName);
+    const matching = (r.videos || []).filter((vid) =>
+      (vid.author?.name || "").toLowerCase().includes(channelName.toLowerCase())
+    );
+    const pool = matching.length > 0 ? matching : r.videos || [];
+    const getDaysAgo = (agoStr?: string): number => {
+      if (!agoStr) return 9999;
+      const str = agoStr.toLowerCase();
+      const num = parseInt(str.match(/\d+/)?.[0] || "1", 10);
+      if (str.includes("minute") || str.includes("minuto") || str.includes("second") || str.includes("segundo") || str.includes("hour") || str.includes("hora")) return num / 24;
+      if (str.includes("day") || str.includes("dia")) return num;
+      if (str.includes("week") || str.includes("semana")) return num * 7;
+      if (str.includes("month") || str.includes("mês") || str.includes("mes")) return num * 30;
+      if (str.includes("year") || str.includes("ano")) return num * 365;
+      return 9999;
+    };
+    const sorted = [...pool].sort((a, b) => getDaysAgo(a.ago) - getDaysAgo(b.ago));
+    const v = sorted[0];
+    if (!v) return null;
+
+    return {
+      id: v.videoId,
+      title: v.title,
+      artist: v.author?.name || channelName,
+      duration: v.seconds || 0,
+      durationFormatted: v.timestamp || "",
+      thumbnail: v.thumbnail || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+      highResThumbnail: `https://i.ytimg.com/vi/${v.videoId}/maxresdefault.jpg`,
+      category: "Recentes",
+      tags: [channelName, "Recentes"],
+      playsCount: v.views || 0,
+      publishedAgo: v.ago || "Recente",
+    };
+  }
+
+  // Latest video from any user's top watched channel (always fresh)
+  app.get("/api/channel-latest", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+
+    const name = ((req.query.name as string) || "David Herick").trim();
+    try {
+      const video = await fetchLatestVideoForChannel(name);
+      return res.json({ video });
+    } catch (err) {
+      console.error("Error in /api/channel-latest:", err);
+      return res.status(500).json({ error: "Failed to fetch latest channel video", video: null });
+    }
+  });
+
+  // Backward-compatible alias for latest David Herick upload
+  app.get("/api/david-herick-latest", async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    try {
+      const video = await fetchLatestVideoForChannel("David Herick");
+      return res.json({ video });
+    } catch (err) {
+      console.error("Error in /api/david-herick-latest:", err);
+      return res.status(500).json({ error: "Failed to fetch latest video", video: null });
     }
   });
 
@@ -304,7 +549,7 @@ async function startServer() {
       const channelData = {
         id: channelName,
         name: firstVideo?.author?.name || channelName,
-        avatar: firstVideo ? `https://i.ytimg.com/vi/${firstVideo.videoId}/hqdefault.jpg` : `https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop`,
+        avatar: firstVideo ? `https://i.ytimg.com/vi/${firstVideo.videoId}/hqdefault.jpg` : "",
         subscribers: "Canal Verificado • YouTube",
       };
 

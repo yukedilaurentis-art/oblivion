@@ -410,6 +410,8 @@ jobs:
               private var pendingScripts: [String] = []
               private var shouldBePlaying = false
               private var isVideoMode = false
+              private var lastVideoFrame: CGRect?
+              private var lastVideoRadius: CGFloat = 23
               private var lastLoadTimestamp: TimeInterval = 0
               private var remoteCommandsConfigured = false
               private var nowPlayingTitle: String = "Oblivion"
@@ -444,11 +446,12 @@ jobs:
                   config.mediaTypesRequiringUserActionForPlayback = []
                   config.userContentController.add(self, name: "oblivionPlayerEvent")
 
-                  let pwv = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 200), configuration: config)
-                  pwv.alpha = 0.01
+                  let pwv = WKWebView(frame: CGRect(x: 0, y: 0, width: 272, height: 153), configuration: config)
+                  pwv.alpha = 0.002
                   pwv.isUserInteractionEnabled = false
                   pwv.scrollView.isScrollEnabled = false
                   pwv.scrollView.bounces = false
+                  pwv.scrollView.contentInsetAdjustmentBehavior = .never
                   pwv.backgroundColor = .black
                   pwv.isOpaque = false
                   pwv.navigationDelegate = self
@@ -464,6 +467,12 @@ jobs:
                       name: AVAudioSession.interruptionNotification,
                       object: nil
                   )
+                  NotificationCenter.default.addObserver(
+                      self,
+                      selector: #selector(handleAppDidBecomeActive),
+                      name: UIApplication.didBecomeActiveNotification,
+                      object: nil
+                  )
 
                   let html = """
           <!doctype html>
@@ -473,7 +482,19 @@ jobs:
           <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
           <meta name="referrer" content="strict-origin-when-cross-origin">
           <style>
-            html, body, #player, iframe {
+            html, body {
+              position: fixed;
+              inset: 0;
+              margin: 0;
+              padding: 0;
+              width: 100%;
+              height: 100%;
+              background: #000;
+              overflow: hidden;
+            }
+            #player, iframe {
+              position: absolute;
+              inset: 0;
               margin: 0;
               padding: 0;
               width: 100% !important;
@@ -481,6 +502,7 @@ jobs:
               background: #000;
               overflow: hidden;
               border: 0;
+              display: block;
             }
           </style>
           </head>
@@ -637,7 +659,33 @@ jobs:
                   }
               }
 
+              @objc private func handleAppDidBecomeActive() {
+                  DispatchQueue.main.async {
+                      guard self.isVideoMode,
+                            let pwv = self.playerWebView,
+                            let capVC = self.hostViewController,
+                            let frame = self.lastVideoFrame else {
+                          return
+                      }
+                      pwv.frame = frame
+                      pwv.scrollView.contentOffset = .zero
+                      pwv.layer.cornerRadius = self.lastVideoRadius
+                      pwv.layer.masksToBounds = true
+                      pwv.clipsToBounds = true
+                      pwv.alpha = 1.0
+                      pwv.isUserInteractionEnabled = true
+                      capVC.view.bringSubviewToFront(pwv)
+                  }
+              }
+
               func handleEnterBackground() {
+                  DispatchQueue.main.async {
+                      if let pwv = self.playerWebView, let capVC = self.hostViewController {
+                          pwv.alpha = 0.002
+                          pwv.isUserInteractionEnabled = false
+                          capVC.view.insertSubview(pwv, at: 0)
+                      }
+                  }
                   guard shouldBePlaying else { return }
                   ensureBackgroundPlayback()
               }
@@ -749,12 +797,15 @@ jobs:
                       if active, let d = rectDict {
                           let x = (d["x"] as? Double) ?? Double((d["x"] as? Int) ?? 0)
                           let y = (d["y"] as? Double) ?? Double((d["y"] as? Int) ?? 0)
-                          let w = (d["width"] as? Double) ?? Double((d["width"] as? Int) ?? 320)
-                          let h = (d["height"] as? Double) ?? Double((d["height"] as? Int) ?? 180)
-                          let radius = (d["radius"] as? Double) ?? Double((d["radius"] as? Int) ?? 24)
+                          let w = (d["width"] as? Double) ?? Double((d["width"] as? Int) ?? 272)
+                          let h = (d["height"] as? Double) ?? Double((d["height"] as? Int) ?? 153)
+                          let radius = (d["radius"] as? Double) ?? Double((d["radius"] as? Int) ?? 23)
                           let localRect = CGRect(x: x, y: y, width: max(1, w), height: max(1, h))
                           let targetFrame = mainWebView.convert(localRect, to: capVC.view)
+                          self.lastVideoFrame = targetFrame
+                          self.lastVideoRadius = CGFloat(radius)
                           pwv.frame = targetFrame
+                          pwv.scrollView.contentOffset = .zero
                           pwv.layer.cornerRadius = CGFloat(radius)
                           pwv.layer.masksToBounds = true
                           pwv.clipsToBounds = true
@@ -762,10 +813,11 @@ jobs:
                           pwv.isUserInteractionEnabled = true
                           capVC.view.bringSubviewToFront(pwv)
                       } else {
-                          pwv.alpha = 0.01
+                          self.lastVideoFrame = nil
+                          pwv.alpha = 0.002
                           pwv.isUserInteractionEnabled = false
                           pwv.layer.cornerRadius = 0
-                          pwv.frame = CGRect(x: 0, y: 0, width: 320, height: 200)
+                          pwv.frame = CGRect(x: 0, y: 0, width: 272, height: 153)
                           capVC.view.insertSubview(pwv, at: 0)
                       }
                   }

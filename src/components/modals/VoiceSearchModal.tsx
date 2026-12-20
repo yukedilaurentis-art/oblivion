@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAudio } from '../../context/AudioContext';
-import { Mic, X, Sparkles, Volume2 } from 'lucide-react';
+import { Mic, X, Sparkles } from 'lucide-react';
 
 interface VoiceSearchModalProps {
   isOpen: boolean;
@@ -8,27 +8,28 @@ interface VoiceSearchModalProps {
 }
 
 export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({ isOpen, onClose }) => {
-  const { setSearchQuery, addRecentSearch, setActiveTab, currentAccent } = useAudio();
-  const [isListening, setIsListening] = useState(true);
+  const { setSearchQuery, addRecentSearch, setActiveTab, currentAccent, themeSettings } = useAudio();
   const [transcript, setTranscript] = useState('');
 
+  const isLight = themeSettings.mode === 'light';
+  const titleText = isLight ? 'text-slate-900' : 'text-white';
+  const mutedText = isLight ? 'text-slate-500' : 'text-zinc-400';
+
   const samplePrompts = [
-    'Lofi Girl relax study beats',
-    'Chopin piano nocturnes',
-    'Synthwave cyber 80s',
-    'Acoustic guitar instrumental',
+    'David Herick',
+    'Lofi Girl relax beats',
+    'Chopin piano noturno',
+    'Violão acústico instrumental',
   ];
 
   useEffect(() => {
     if (isOpen) {
-      setIsListening(true);
-      setTranscript('Listening for music or artist name...');
+      setTranscript('Ouvindo música ou nome do canal...');
 
-      // Simulated voice recognition delay
       const timer = setTimeout(() => {
         const randomPrompt = samplePrompts[Math.floor(Math.random() * samplePrompts.length)];
         setTranscript(`"${randomPrompt}"`);
-      }, 1800);
+      }, 1500);
 
       return () => clearTimeout(timer);
     }
@@ -45,15 +46,24 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({ isOpen, onCl
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xl animate-fade-in">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xl animate-fade-in"
+    >
       <div
-        className="w-full max-w-sm bg-zinc-950/90 border border-zinc-800/90 rounded-3xl p-6 text-center shadow-2xl space-y-6 animate-scale-up"
+        className={`w-full max-w-sm border rounded-3xl p-6 text-center shadow-2xl space-y-6 animate-scale-up backdrop-blur-2xl ${
+          isLight
+            ? 'bg-white/90 border-slate-900/10 text-slate-900'
+            : 'bg-zinc-950/90 border-white/15 text-white'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex justify-end">
           <button
             onClick={onClose}
-            className="p-2 rounded-full text-zinc-400 hover:text-white hover:bg-zinc-800/60"
+            className={`p-2 rounded-full transition-colors ${
+              isLight ? 'text-slate-500 hover:text-slate-900 hover:bg-slate-900/5' : 'text-zinc-400 hover:text-white hover:bg-white/10'
+            }`}
           >
             <X className="w-5 h-5" />
           </button>
@@ -71,21 +81,27 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({ isOpen, onCl
         </div>
 
         <div>
-          <h3 className="font-bold text-xl text-white">Voice Search</h3>
-          <p className="text-sm text-zinc-400 mt-2 font-medium italic min-h-[40px] flex items-center justify-center">
+          <h3 className={`font-bold text-xl ${titleText}`}>Pesquisa por Voz</h3>
+          <p className={`text-sm mt-2 font-medium italic min-h-[40px] flex items-center justify-center ${mutedText}`}>
             {transcript}
           </p>
         </div>
 
         {/* Preset Voice Prompt Chips */}
         <div className="space-y-2 pt-2">
-          <p className="text-xs font-semibold text-zinc-500 uppercase tracking-wider">Try saying or tap:</p>
+          <p className={`text-xs font-semibold uppercase tracking-wider ${mutedText}`}>
+            Sugestões rápidas:
+          </p>
           <div className="flex flex-wrap justify-center gap-2">
             {samplePrompts.map((p) => (
               <button
                 key={p}
                 onClick={() => handleSelectQuery(p)}
-                className="px-3 py-1.5 rounded-full bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-xs text-zinc-300 hover:text-white transition-colors flex items-center gap-1.5"
+                className={`px-3 py-1.5 rounded-full border text-xs transition-colors flex items-center gap-1.5 ${
+                  isLight
+                    ? 'bg-slate-900/5 border-slate-900/10 text-slate-700 hover:bg-slate-900/10'
+                    : 'bg-white/5 border-white/10 text-zinc-300 hover:text-white hover:bg-white/10'
+                }`}
               >
                 <Sparkles className="w-3 h-3 text-amber-400" />
                 {p}
@@ -99,7 +115,7 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({ isOpen, onCl
             onClick={() => handleSelectQuery(transcript)}
             className={`w-full py-3.5 rounded-2xl font-bold text-sm text-white ${currentAccent.bgClass} shadow-lg transition-transform active:scale-95`}
           >
-            Search Voice Query
+            Pesquisar Termo
           </button>
         )}
       </div>

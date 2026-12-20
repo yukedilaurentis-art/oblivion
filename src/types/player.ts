@@ -10,6 +10,8 @@ export interface Track {
   tags?: string[];
   playsCount?: number;
   addedAt?: number;
+  publishedAt?: string;
+  publishedAgo?: string;
   url?: string;
   lyrics?: string[];
 }

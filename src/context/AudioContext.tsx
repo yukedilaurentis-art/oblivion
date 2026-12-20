@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
-import { Track, Playlist, ThemeSettings, ThemeMode, AccentColorOption, HistoryItem, Channel } from '../types/player';
+import { Track, Playlist, ThemeSettings, AccentColorOption, HistoryItem, Channel } from '../types/player';
 import { CURATED_TRACKS } from '../data/curatedTracks';
-import { extractYouTubeId, getYouTubeThumbnail, searchYouTubeOnline } from '../utils/youtube';
+import { extractYouTubeId, fetchLatestChannelVideo, getYouTubeThumbnail, searchYouTubeOnline } from '../utils/youtube';
 import { isCapacitorNative } from '../utils/native';
 import { ChannelModal } from '../components/modals/ChannelModal';
 
@@ -70,18 +70,37 @@ export interface HomeOverviewData {
   };
 }
 
+export interface VideoSlotRect {
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+  radius?: number;
+  visible: boolean;
+}
+
 interface AudioContextType {
   // Navigation & UI state
   activeTab: 'home' | 'search' | 'library' | 'settings';
   setActiveTab: (tab: 'home' | 'search' | 'library' | 'settings') => void;
   isFullPlayerOpen: boolean;
   setIsFullPlayerOpen: (open: boolean) => void;
+  isVideoModeActive: boolean;
+  setIsVideoModeActive: React.Dispatch<React.SetStateAction<boolean>>;
+  videoSlotRect: VideoSlotRect | null;
+  setVideoSlotRect: React.Dispatch<React.SetStateAction<VideoSlotRect | null>>;
 
-  // Home Recommendations Overview & Cache
+  // Home Recommendations Overview & Dynamic Most-Watched Channel Latest
   homeOverviewData: HomeOverviewData | null;
   isHomeLoaded: boolean;
   setHomeOverviewData: (data: HomeOverviewData) => void;
   fetchHomeOverview: (forceRefresh?: boolean) => Promise<void>;
+  recommendedLatest: Track | null;
+  isRecommendedLatestLoading: boolean;
+  fetchRecommendedLatest: (force?: boolean) => Promise<void>;
+  davidHerickLatest: Track | null;
+  isDavidHerickLoading: boolean;
+  fetchDavidHerickLatest: (force?: boolean) => Promise<void>;
 
   // Track & Player state
   currentTrack: Track | null;
@@ -113,6 +132,7 @@ interface AudioContextType {
   removeFromQueue: (index: number) => void;
   reorderQueue: (startIndex: number, endIndex: number) => void;
   clearQueue: () => void;
+  dismissPlayer: () => void;
   setSleepTimer: (minutes: number | null) => void;
 
   // Favorites & Playlists & History
@@ -146,8 +166,8 @@ interface AudioContextType {
   pasteAndPlayUrl: (url: string) => Promise<Track | null>;
 
   // Settings & Themes
-  themeSettings: ThemeSettings & { language?: 'pt' | 'en' };
-  updateThemeSettings: (settings: Partial<ThemeSettings & { language?: 'pt' | 'en' }>) => void;
+  themeSettings: ThemeSettings;
+  updateThemeSettings: (settings: Partial<ThemeSettings>) => void;
   currentAccent: AccentColorOption;
 
   // YouTube Engine bridge ref callbacks
@@ -166,11 +186,40 @@ const LOCAL_STORAGE_KEY_SETTINGS = 'oblivion_settings_v2';
 const LOCAL_STORAGE_KEY_LAST_TRACK = 'oblivion_last_track_v2';
 const LOCAL_STORAGE_KEY_RECENT_SEARCHES = 'oblivion_recent_searches_v2';
 const LOCAL_STORAGE_KEY_FOLLOWED = 'oblivion_followed_channels_v2';
+const LOCAL_STORAGE_KEY_CHANNEL_COUNTS = 'oblivion_channel_counts_v1';
+const LOCAL_STORAGE_KEY_HOME_CACHE = 'oblivion_home_overview_cache_v1';
+const LOCAL_STORAGE_KEY_RECOMMENDED_LATEST = 'oblivion_recommended_latest_v1';
+
+const GENERIC_CHANNEL_NAMES = new Set([
+  'canal do youtube',
+  'youtube channel',
+  'criador',
+  'criador do youtube',
+  'artista do youtube',
+  'youtube',
+  'desconhecido',
+]);
+
+function isValidTrackChannelName(name?: string): name is string {
+  if (!name) return false;
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  return !GENERIC_CHANNEL_NAMES.has(trimmed.toLowerCase());
+}
+
+interface ChannelStat {
+  name: string;
+  count: number;
+  lastPlayedAt: number;
+}
 
 export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // Navigation State
   const [activeTab, setActiveTab] = useState<'home' | 'search' | 'library' | 'settings'>('home');
   const [isFullPlayerOpen, setIsFullPlayerOpen] = useState<boolean>(false);
+  // PiP / Video mode is enabled by default; user taps "Áudio" to switch to audio-only cover mode
+  const [isVideoModeActive, setIsVideoModeActive] = useState<boolean>(true);
+  const [videoSlotRect, setVideoSlotRect] = useState<VideoSlotRect | null>(null);
 
   // Favorites, Playlists, History
   const [history, setHistory] = useState<HistoryItem[]>(() => {
@@ -181,6 +230,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return [];
     }
   });
+  const historyRef = useRef<HistoryItem[]>(history);
+  historyRef.current = history;
 
   const [favorites, setFavorites] = useState<Track[]>(() => {
     try {
@@ -230,17 +281,219 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [sleepTimerMinutes, setSleepTimerMinutes] = useState<number | null>(null);
   const [sleepTimerEndsAt, setSleepTimerEndsAt] = useState<number | null>(null);
 
-  // Home Recommendations Cache
-  const [homeOverviewData, setHomeOverviewData] = useState<HomeOverviewData | null>(null);
-  const [isHomeLoaded, setIsHomeLoaded] = useState<boolean>(false);
+  // Home Recommendations Cache (only changes on initial load or explicit Home refresh)
+  const initialHomeCacheRef = useRef<{ data: HomeOverviewData; cachedAt: number } | null>(null);
+  if (initialHomeCacheRef.current === null) {
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_KEY_HOME_CACHE);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.data?.paraVoce && Array.isArray(parsed.data.paraVoce) && parsed.data.paraVoce.length > 0) {
+          initialHomeCacheRef.current = {
+            data: parsed.data,
+            cachedAt: typeof parsed.cachedAt === 'number' ? parsed.cachedAt : 0,
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const [homeOverviewData, setHomeOverviewData] = useState<HomeOverviewData | null>(
+    () => initialHomeCacheRef.current?.data || null
+  );
+  const [isHomeLoaded, setIsHomeLoaded] = useState<boolean>(
+    () => Boolean(initialHomeCacheRef.current?.data)
+  );
+  const isHomeLoadedRef = useRef<boolean>(Boolean(initialHomeCacheRef.current?.data));
+  isHomeLoadedRef.current = isHomeLoaded;
+  const homeCachedAtRef = useRef<number>(initialHomeCacheRef.current?.cachedAt || 0);
+  const isFetchingHomeRef = useRef<boolean>(false);
+
+  // Channel playback frequency tracking for personalized "Recentes" recommendation
+  const [channelStats, setChannelStats] = useState<Record<string, ChannelStat>>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_KEY_CHANNEL_COUNTS);
+      if (saved) {
+        return JSON.parse(saved);
+      }
+    } catch {
+      // ignore
+    }
+    const seeded: Record<string, ChannelStat> = {};
+    for (const item of historyRef.current) {
+      const artist = item?.track?.artist;
+      if (!isValidTrackChannelName(artist)) continue;
+      const key = artist.trim().toLowerCase();
+      const prev = seeded[key];
+      seeded[key] = {
+        name: prev?.name || artist.trim(),
+        count: (prev?.count || 0) + 1,
+        lastPlayedAt: Math.max(prev?.lastPlayedAt || 0, item.playedAt || 0),
+      };
+    }
+    return seeded;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEY_CHANNEL_COUNTS, JSON.stringify(channelStats));
+    } catch {
+      // ignore
+    }
+  }, [channelStats]);
+
+  // Latest upload from the user's most watched channel (updates dynamically)
+  const [recommendedLatest, setRecommendedLatest] = useState<Track | null>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_KEY_RECOMMENDED_LATEST);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.video?.id) return parsed.video as Track;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const recommendedLatestRef = useRef<Track | null>(null);
+  recommendedLatestRef.current = recommendedLatest;
+  const [isRecommendedLatestLoading, setIsRecommendedLatestLoading] = useState<boolean>(false);
+  const lastRecommendedFetchAtRef = useRef<number>(0);
+  const lastRecommendedChannelRef = useRef<string>('');
+  const topChannelNameRef = useRef<string>('David Herick');
+  const followedChannelsRef = useRef<Channel[]>([]);
+
+  const computeTopWatchedChannel = useCallback((): string => {
+    const stats = Object.values(channelStats);
+    if (stats.length > 0) {
+      const sorted = [...stats].sort((a, b) => {
+        if (b.count !== a.count) return b.count - a.count;
+        return b.lastPlayedAt - a.lastPlayedAt;
+      });
+      if (sorted[0]?.name) return sorted[0].name;
+    }
+
+    // Fallback to frequency directly from history if stats map is empty
+    const counts = new Map<string, ChannelStat>();
+    for (const h of historyRef.current) {
+      if (!isValidTrackChannelName(h?.track?.artist)) continue;
+      const key = h.track.artist.trim().toLowerCase();
+      const prev = counts.get(key);
+      counts.set(key, {
+        name: prev?.name || h.track.artist.trim(),
+        count: (prev?.count || 0) + 1,
+        lastPlayedAt: Math.max(prev?.lastPlayedAt || 0, h.playedAt || 0),
+      });
+    }
+    const histSorted = Array.from(counts.values()).sort((a, b) =>
+      b.count !== a.count ? b.count - a.count : b.lastPlayedAt - a.lastPlayedAt
+    );
+    if (histSorted[0]?.name) return histSorted[0].name;
+
+    if (followedChannelsRef.current[0]?.name) {
+      return followedChannelsRef.current[0].name;
+    }
+    return 'David Herick';
+  }, [channelStats]);
+
+  const currentTopChannel = computeTopWatchedChannel();
+  topChannelNameRef.current = currentTopChannel;
+
+  const fetchRecommendedLatest = useCallback(async (force = false) => {
+    const targetChannel = topChannelNameRef.current || 'David Herick';
+    const now = Date.now();
+    const channelChanged =
+      lastRecommendedChannelRef.current.toLowerCase() !== targetChannel.toLowerCase();
+
+    if (
+      !force &&
+      !channelChanged &&
+      now - lastRecommendedFetchAtRef.current < 30_000 &&
+      recommendedLatestRef.current
+    ) {
+      return;
+    }
+
+    lastRecommendedFetchAtRef.current = now;
+    lastRecommendedChannelRef.current = targetChannel;
+    setIsRecommendedLatestLoading(true);
+    try {
+      const video = await fetchLatestChannelVideo(targetChannel);
+      if (video) {
+        setRecommendedLatest(video);
+        try {
+          localStorage.setItem(
+            LOCAL_STORAGE_KEY_RECOMMENDED_LATEST,
+            JSON.stringify({ channel: targetChannel, video, cachedAt: Date.now() })
+          );
+        } catch {
+          // ignore
+        }
+      }
+    } catch (err) {
+      console.warn('Recommended latest fetch notice:', err);
+    } finally {
+      setIsRecommendedLatestLoading(false);
+    }
+  }, []);
+
+  // Refresh when the user's top watched channel changes
+  useEffect(() => {
+    fetchRecommendedLatest(true);
+  }, [currentTopChannel, fetchRecommendedLatest]);
+
+  // Keep top channel's latest video updated on app resume / periodic check
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        if (Date.now() - lastRecommendedFetchAtRef.current > 60_000) {
+          fetchRecommendedLatest(true);
+        }
+      }
+    };
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchRecommendedLatest(true);
+      }
+    }, 3 * 60 * 1000);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [fetchRecommendedLatest]);
+
+  const persistHomeCache = (data: HomeOverviewData) => {
+    try {
+      const now = Date.now();
+      homeCachedAtRef.current = now;
+      localStorage.setItem(
+        LOCAL_STORAGE_KEY_HOME_CACHE,
+        JSON.stringify({ data, cachedAt: now })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  };
 
   const fetchHomeOverview = useCallback(async (forceRefresh = false) => {
-    if (isHomeLoaded && homeOverviewData && !forceRefresh) return;
+    if (isFetchingHomeRef.current) return;
+    if (isHomeLoadedRef.current && !forceRefresh) {
+      // Cached home suggestions are already rendered instantaneously.
+      // Only refresh in background if cache is older than 10 minutes.
+      if (Date.now() - homeCachedAtRef.current < 10 * 60 * 1000) {
+        return;
+      }
+    }
+    isFetchingHomeRef.current = true;
     try {
-      const historyArtists = Array.from(new Set(history.map((h) => h.track.artist).filter(Boolean))).slice(0, 5);
-      const historyCategories = Array.from(new Set(history.map((h) => h.track.category).filter(Boolean))).slice(0, 5);
-      const historyTags = Array.from(new Set(history.flatMap((h) => h.track.tags || []).filter(Boolean))).slice(0, 5);
-      const excludeIds = history.map((h) => h.track.id);
+      const currentHistory = historyRef.current;
+      const historyArtists = Array.from(new Set(currentHistory.map((h) => h.track.artist).filter(Boolean))).slice(0, 5);
+      const historyCategories = Array.from(new Set(currentHistory.map((h) => h.track.category).filter(Boolean))).slice(0, 5);
+      const historyTags = Array.from(new Set(currentHistory.flatMap((h) => h.track.tags || []).filter(Boolean))).slice(0, 5);
+      const excludeIds = forceRefresh ? currentHistory.slice(0, 12).map((h) => h.track.id) : [];
 
       if (isCapacitorNative()) {
         const excludeSet = new Set(excludeIds);
@@ -260,30 +513,46 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           { key: 'popHits', query: 'pop hits eletronica 2026' },
         ];
 
-        const [paraVoceRaw, ...sectionResults] = await Promise.all([
-          searchYouTubeOnline(paraVoceQuery, 16),
-          ...sectionQueries.map((s) =>
-            searchYouTubeOnline(s.query, 12).then((tracks) => ({
-              key: s.key,
-              tracks: tracks.filter((t) => t.id && !excludeSet.has(t.id)),
-            }))
-          ),
-        ]);
+        const latestHome: HomeOverviewData = {
+          paraVoce: [],
+          sections: {},
+        };
 
-        const paraVoceFiltered = paraVoceRaw.filter((t) => t.id && !excludeSet.has(t.id));
-        const sectionData: HomeOverviewData['sections'] = {};
-        let totalTracks = paraVoceFiltered.length;
-        sectionResults.forEach((entry) => {
-          sectionData[entry.key] = entry.tracks;
-          totalTracks += entry.tracks.length;
+        const publishIncremental = () => {
+          const snapshot: HomeOverviewData = {
+            paraVoce: [...latestHome.paraVoce],
+            sections: { ...latestHome.sections },
+          };
+          setHomeOverviewData(snapshot);
+          const hasAny =
+            snapshot.paraVoce.length > 0 ||
+            Object.values(snapshot.sections).some((list) => list.length > 0);
+          if (hasAny) {
+            setIsHomeLoaded(true);
+          }
+        };
+
+        const paraVocePromise = searchYouTubeOnline(paraVoceQuery, 16, { fast: true }).then((raw) => {
+          const filtered = raw.filter((t) => t.id && !excludeSet.has(t.id));
+          latestHome.paraVoce = filtered;
+          if (filtered.length > 0) {
+            publishIncremental();
+          }
         });
 
-        setHomeOverviewData({
-          paraVoce: paraVoceFiltered,
-          sections: sectionData,
-        });
-        if (totalTracks > 0) {
-          setIsHomeLoaded(true);
+        const sectionPromises = sectionQueries.map((s) =>
+          searchYouTubeOnline(s.query, 12, { fast: true }).then((tracks) => {
+            const filtered = tracks.filter((t) => t.id && !excludeSet.has(t.id));
+            latestHome.sections[s.key] = filtered;
+            if (filtered.length > 0) {
+              publishIncremental();
+            }
+          })
+        );
+
+        await Promise.all([paraVocePromise, ...sectionPromises]);
+        if (latestHome.paraVoce.length > 0) {
+          persistHomeCache(latestHome);
         }
         return;
       }
@@ -293,6 +562,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (historyCategories.length > 0) params.append('categories', historyCategories.join(','));
       if (historyTags.length > 0) params.append('tags', historyTags.join(','));
       if (excludeIds.length > 0) params.append('exclude', excludeIds.join(','));
+      if (forceRefresh) params.append('refresh', '1');
 
       const res = await fetch(`/api/home-overview?${params.toString()}`);
       if (res.ok) {
@@ -300,12 +570,17 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (data && data.paraVoce) {
           setHomeOverviewData(data);
           setIsHomeLoaded(true);
+          if (data.paraVoce.length > 0) {
+            persistHomeCache(data);
+          }
         }
       }
     } catch (err) {
       console.warn('Notice loading home overview:', err);
+    } finally {
+      isFetchingHomeRef.current = false;
     }
-  }, [isHomeLoaded, homeOverviewData, history]);
+  }, []);
 
   // Channel Modal & Followed Channels
   const [selectedChannelName, setSelectedChannelName] = useState<string | null>(null);
@@ -317,6 +592,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return [];
     }
   });
+  followedChannelsRef.current = followedChannels;
 
   useEffect(() => {
     try {
@@ -337,7 +613,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           {
             id: ch.id || ch.name,
             name: ch.name,
-            avatar: ch.avatar || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop',
+            avatar: ch.avatar || '',
             subscribers: ch.subscribers || 'Criador do YouTube',
             followedAt: Date.now(),
           },
@@ -374,7 +650,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   });
 
   // Theme & Preferences Settings
-  const [themeSettings, setThemeSettings] = useState<ThemeSettings & { language?: 'pt' | 'en' }>(() => {
+  const [themeSettings, setThemeSettings] = useState<ThemeSettings>(() => {
     try {
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY_SETTINGS);
       if (saved) return JSON.parse(saved);
@@ -388,7 +664,6 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       animationSpeed: 'normal',
       audioQuality: 'high',
       visualizerEnabled: false,
-      language: 'pt',
     };
   });
 
@@ -431,12 +706,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [themeSettings]);
 
   useEffect(() => {
-    if (currentTrack) {
-      try {
+    try {
+      if (currentTrack) {
         localStorage.setItem(LOCAL_STORAGE_KEY_LAST_TRACK, JSON.stringify(currentTrack));
-      } catch (e) {
-        console.error(e);
+      } else {
+        localStorage.removeItem(LOCAL_STORAGE_KEY_LAST_TRACK);
       }
+    } catch (e) {
+      console.error(e);
     }
   }, [currentTrack]);
 
@@ -448,25 +725,35 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [recentSearches]);
 
-  // Handle Theme CSS variables & body background
+  // Handle Theme CSS variables, dark class, animation speed & body background
   useEffect(() => {
     const root = document.documentElement;
     root.style.setProperty('--color-accent-hex', currentAccent.hex);
 
-    if (themeSettings.mode === 'amoled') {
-      document.body.style.backgroundColor = '#000000';
-      document.body.classList.add('mode-amoled');
-      document.body.classList.remove('mode-dark', 'mode-light');
+    if (themeSettings.mode === 'light') {
+      root.classList.remove('dark');
+      document.body.style.backgroundColor = '#f2f5fa';
+      document.body.classList.add('mode-light');
+      document.body.classList.remove('mode-amoled', 'mode-dark');
     } else if (themeSettings.mode === 'dark') {
+      root.classList.add('dark');
       document.body.style.backgroundColor = '#0d0f17';
       document.body.classList.add('mode-dark');
       document.body.classList.remove('mode-amoled', 'mode-light');
     } else {
-      document.body.style.backgroundColor = '#f1f5f9';
-      document.body.classList.add('mode-light');
-      document.body.classList.remove('mode-amoled', 'mode-dark');
+      root.classList.add('dark');
+      document.body.style.backgroundColor = '#000000';
+      document.body.classList.add('mode-amoled');
+      document.body.classList.remove('mode-dark', 'mode-light');
     }
-  }, [themeSettings.mode, currentAccent]);
+
+    document.body.classList.remove('anim-snappy', 'anim-reduced');
+    if (themeSettings.animationSpeed === 'snappy') {
+      document.body.classList.add('anim-snappy');
+    } else if (themeSettings.animationSpeed === 'reduced') {
+      document.body.classList.add('anim-reduced');
+    }
+  }, [themeSettings.mode, themeSettings.animationSpeed, currentAccent]);
 
   // Sleep timer countdown
   useEffect(() => {
@@ -499,10 +786,26 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, []);
 
   const addToHistory = useCallback((track: Track) => {
+    const now = Date.now();
     setHistory((prev) => {
       const filtered = prev.filter((item) => item.track.id !== track.id);
-      return [{ track, playedAt: Date.now() }, ...filtered.slice(0, 49)];
+      return [{ track, playedAt: now }, ...filtered.slice(0, 49)];
     });
+    if (isValidTrackChannelName(track.artist)) {
+      const artistClean = track.artist.trim();
+      const key = artistClean.toLowerCase();
+      setChannelStats((prev) => {
+        const existing = prev[key];
+        return {
+          ...prev,
+          [key]: {
+            name: artistClean,
+            count: (existing?.count || 0) + 1,
+            lastPlayedAt: now,
+          },
+        };
+      });
+    }
   }, []);
 
   // Play a specific track
@@ -792,6 +1095,38 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [currentTrack]);
 
+  const dismissPlayer = useCallback(() => {
+    setIsPlaying(false);
+    setIsFullPlayerOpen(false);
+    setVideoSlotRect(null);
+    if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
+      try {
+        ytPlayerRef.current.pauseVideo();
+      } catch {
+        // ignore
+      }
+    }
+    setCurrentTrack(null);
+    setQueue([]);
+    setQueueIndex(0);
+    setCurrentTime(0);
+    setSleepTimerMinutes(null);
+    setSleepTimerEndsAt(null);
+    try {
+      localStorage.removeItem(LOCAL_STORAGE_KEY_LAST_TRACK);
+    } catch {
+      // ignore
+    }
+    if (typeof window !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
   const setSleepTimer = useCallback((minutes: number | null) => {
     setSleepTimerMinutes(minutes);
     if (minutes === null || minutes <= 0) {
@@ -881,6 +1216,12 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const clearHistory = useCallback(() => {
     setHistory([]);
+    setChannelStats({});
+    try {
+      localStorage.removeItem(LOCAL_STORAGE_KEY_CHANNEL_COUNTS);
+    } catch {
+      // ignore
+    }
   }, []);
 
   // Recent Searches
@@ -944,7 +1285,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [playTrack]
   );
 
-  const updateThemeSettings = useCallback((newPartial: Partial<ThemeSettings & { language?: 'pt' | 'en' }>) => {
+  const updateThemeSettings = useCallback((newPartial: Partial<ThemeSettings>) => {
     setThemeSettings((prev) => ({ ...prev, ...newPartial }));
   }, []);
 
@@ -955,10 +1296,20 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setActiveTab,
         isFullPlayerOpen,
         setIsFullPlayerOpen,
+        isVideoModeActive,
+        setIsVideoModeActive,
+        videoSlotRect,
+        setVideoSlotRect,
         homeOverviewData,
         isHomeLoaded,
         setHomeOverviewData,
         fetchHomeOverview,
+        recommendedLatest,
+        isRecommendedLatestLoading,
+        fetchRecommendedLatest,
+        davidHerickLatest: recommendedLatest,
+        isDavidHerickLoading: isRecommendedLatestLoading,
+        fetchDavidHerickLatest: fetchRecommendedLatest,
         currentTrack,
         isPlaying,
         currentTime,
@@ -986,6 +1337,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         removeFromQueue,
         reorderQueue,
         clearQueue,
+        dismissPlayer,
         setSleepTimer,
         favorites,
         toggleFavorite,

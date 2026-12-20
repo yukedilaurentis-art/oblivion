@@ -63,6 +63,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
     nextTrack,
     previousTrack,
     seek,
+    videoSlotRect,
   } = useAudio();
 
   const isNative = isCapacitorNative();
@@ -90,6 +91,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const playbackRateRef = useRef<number>(playbackRate);
   const currentTrackIdRef = useRef<string | null>(currentTrack?.id || null);
   const lastTrackLoadAtRef = useRef<number>(0);
+  const lastBackgroundTransitionAtRef = useRef<number>(0);
   const audioBridgeRef = useRef<any>(null);
   const nativeFallbackRef = useRef<string | null>(nativeUseIframeFallbackForId);
 
@@ -126,6 +128,8 @@ export const HiddenYouTubeEngine: React.FC = () => {
       if (getIosNativePlayerHandler()) {
         if (audioRef.current) {
           audioRef.current.pause();
+          audioRef.current.removeAttribute('src');
+          audioRef.current.load();
         }
         lastLoadedTrackIdRef.current = null;
         setHasIosBridge(true);
@@ -298,10 +302,12 @@ export const HiddenYouTubeEngine: React.FC = () => {
       try {
         audio.pause();
         const stream = await fetchNativeAudioStreamUrl(videoId);
-        if (loadTokenRef.current !== token) return;
+        if (loadTokenRef.current !== token || getIosNativePlayerHandler()) return;
 
         if (!stream?.url) {
           console.warn('No direct native audio stream for track; trying iframe fallback:', videoId);
+          audio.removeAttribute('src');
+          audio.load();
           nativeFallbackRef.current = videoId;
           setNativeUseIframeFallbackForId(videoId);
           return;
@@ -464,6 +470,11 @@ export const HiddenYouTubeEngine: React.FC = () => {
   // Keep playing when backgrounded / screen locked
   useEffect(() => {
     const resumeIfPlaying = () => {
+      if (document.visibilityState !== 'visible') {
+        lastBackgroundTransitionAtRef.current = Date.now();
+      } else {
+        lastBackgroundTransitionAtRef.current = Date.now();
+      }
       if (!isPlayingRef.current) return;
       if (!isNative && silentAudioRef.current) {
         silentAudioRef.current.play().catch(() => {});
@@ -499,7 +510,18 @@ export const HiddenYouTubeEngine: React.FC = () => {
 
   // Sync track changes
   useEffect(() => {
-    if (!currentTrack) return;
+    if (!currentTrack) {
+      lastLoadedTrackIdRef.current = null;
+      if (hasIosBridge) {
+        sendIosNativePlayerCommand({ cmd: 'pause' });
+      }
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.removeAttribute('src');
+        audioRef.current.load();
+      }
+      return;
+    }
 
     if (hasIosBridge) {
       if (lastLoadedTrackIdRef.current !== currentTrack.id) {
@@ -524,6 +546,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
     if (!playerRef.current) return;
     if (lastLoadedTrackIdRef.current !== currentTrack.id) {
       lastLoadedTrackIdRef.current = currentTrack.id;
+      lastTrackLoadAtRef.current = Date.now();
       try {
         if (typeof playerRef.current.loadVideoById === 'function') {
           playerRef.current.loadVideoById(currentTrack.id);
@@ -599,6 +622,16 @@ export const HiddenYouTubeEngine: React.FC = () => {
     } catch {
       // ignore
     }
+    try {
+      if (isMutedRef.current) {
+        event.target.mute?.();
+      } else {
+        event.target.unMute?.();
+        event.target.setVolume?.(volumeRef.current);
+      }
+    } catch {
+      // ignore
+    }
     if (isPlayingRef.current) {
       try {
         event.target.playVideo();
@@ -611,6 +644,26 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const onPlayerStateChange: YouTubeProps['onStateChange'] = (event) => {
     if (event.data === 1) {
       consecutiveErrorsRef.current = 0;
+      if (!isPlayingRef.current && Date.now() - lastTrackLoadAtRef.current > 800) {
+        togglePlayPause();
+      }
+    } else if (event.data === 2) {
+      const recentlyBackgrounded = Date.now() - lastBackgroundTransitionAtRef.current < 1200;
+      if (recentlyBackgrounded && isPlayingRef.current) {
+        try {
+          event.target.playVideo?.();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (
+        isPlayingRef.current &&
+        document.visibilityState === 'visible' &&
+        Date.now() - lastTrackLoadAtRef.current > 1500
+      ) {
+        togglePlayPause();
+      }
     } else if (event.data === 0) {
       consecutiveErrorsRef.current = 0;
       handlePlaybackEnded();
@@ -625,6 +678,8 @@ export const HiddenYouTubeEngine: React.FC = () => {
     }
   };
 
+  const isWebVideoVisible = Boolean(videoSlotRect?.visible && !hasIosBridge && !waitingForIosBridge);
+
   const shouldRenderWebIframe =
     currentTrack &&
     !hasIosBridge &&
@@ -632,14 +687,14 @@ export const HiddenYouTubeEngine: React.FC = () => {
     (!isNative || nativeUseIframeFallbackForId === currentTrack.id);
 
   const opts: YouTubeProps['opts'] = {
-    height: '112',
-    width: '200',
+    height: '100%',
+    width: '100%',
     host: isNative ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com',
     playerVars: {
       autoplay: 1,
-      controls: 0,
-      disablekb: 1,
-      fs: 0,
+      controls: 1,
+      disablekb: 0,
+      fs: 1,
       modestbranding: 1,
       rel: 0,
       iv_load_policy: 3,
@@ -664,8 +719,23 @@ export const HiddenYouTubeEngine: React.FC = () => {
 
       {shouldRenderWebIframe && (
         <div
-          className="fixed bottom-0 right-0 pointer-events-none opacity-[0.001] z-[-1] w-[200px] h-[112px] overflow-hidden"
-          aria-hidden="true"
+          className={
+            isWebVideoVisible
+              ? 'oblivion-yt-wrapper fixed z-[55] overflow-hidden bg-black'
+              : 'oblivion-yt-wrapper fixed bottom-0 right-0 pointer-events-none opacity-[0.001] z-[-1] w-[2px] h-[2px] overflow-hidden'
+          }
+          style={
+            isWebVideoVisible && videoSlotRect
+              ? {
+                  top: `${videoSlotRect.top}px`,
+                  left: `${videoSlotRect.left}px`,
+                  width: `${videoSlotRect.width}px`,
+                  height: `${videoSlotRect.height}px`,
+                  borderRadius: `${videoSlotRect.radius ?? 23}px`,
+                }
+              : undefined
+          }
+          aria-hidden={!isWebVideoVisible}
         >
           <YouTube
             videoId={currentTrack!.id}

@@ -10,21 +10,24 @@ interface AddToPlaylistModalProps {
 }
 
 export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({ track, isOpen, onClose }) => {
-  const { playlists, addTrackToPlaylist, createPlaylist, currentAccent } = useAudio();
+  const { playlists, addTrackToPlaylist, createPlaylist, currentAccent, themeSettings } = useAudio();
   const [showCreateNew, setShowCreateNew] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [addedIds, setAddedIds] = useState<string[]>([]);
 
   if (!isOpen || !track) return null;
 
+  const isLight = themeSettings.mode === 'light';
+  const titleText = isLight ? 'text-slate-900' : 'text-white';
+  const mutedText = isLight ? 'text-slate-500' : 'text-zinc-400';
+
   const handleTogglePlaylist = (playlistId: string) => {
     addTrackToPlaylist(playlistId, track);
     setAddedIds((prev) => [...prev, playlistId]);
 
-    // Auto close after brief feedback
     setTimeout(() => {
       onClose();
-    }, 600);
+    }, 500);
   };
 
   const handleCreateAndAdd = (e: React.FormEvent) => {
@@ -38,43 +41,60 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({ track, i
 
     setTimeout(() => {
       onClose();
-    }, 600);
+    }, 500);
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/70 backdrop-blur-md animate-fade-in">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/55 backdrop-blur-xl animate-fade-in"
+    >
       <div
-        className="w-full max-w-md bg-zinc-950/90 border border-zinc-800/80 rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl space-y-5 animate-slide-up"
+        className={`w-full max-w-md border rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl space-y-5 animate-slide-up backdrop-blur-2xl ${
+          isLight
+            ? 'bg-white/90 border-slate-900/10 text-slate-900'
+            : 'bg-zinc-950/90 border-white/15 text-white'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-zinc-800/60 pb-3">
+        <div
+          className={`flex items-center justify-between border-b pb-3 ${
+            isLight ? 'border-slate-900/10' : 'border-white/10'
+          }`}
+        >
           <div className="flex items-center gap-2.5">
             <ListMusic className={`w-5 h-5 ${currentAccent.textClass}`} />
-            <h3 className="font-semibold text-lg text-white">Add to Playlist</h3>
+            <h3 className={`font-semibold text-lg ${titleText}`}>Adicionar à Playlist</h3>
           </div>
           <button
             onClick={onClose}
-            className="p-2 rounded-full text-zinc-400 hover:text-white hover:bg-zinc-800/60 transition-colors"
+            className={`p-2 rounded-full transition-colors ${
+              isLight ? 'text-slate-500 hover:text-slate-900 hover:bg-slate-900/5' : 'text-zinc-400 hover:text-white hover:bg-white/10'
+            }`}
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Selected Track Preview */}
-        <div className="flex items-center gap-3 p-3 rounded-2xl bg-zinc-900/60 border border-zinc-800/50">
+        {/* Selected Track Preview (16:9 thumbnail) */}
+        <div
+          className={`flex items-center gap-3 p-3 rounded-2xl border ${
+            isLight ? 'bg-slate-900/5 border-slate-900/10' : 'bg-white/5 border-white/10'
+          }`}
+        >
           <img
             src={track.thumbnail}
             alt={track.title}
-            className="w-12 h-12 rounded-xl object-cover shadow-sm"
+            className="w-20 aspect-video rounded-xl object-cover shadow-sm shrink-0"
           />
           <div className="flex-1 min-w-0">
-            <p className="text-sm font-medium text-white truncate">{track.title}</p>
-            <p className="text-xs text-zinc-400 truncate">{track.artist}</p>
+            <p className={`text-sm font-medium truncate ${titleText}`}>{track.title}</p>
+            <p className={`text-xs truncate ${mutedText}`}>{track.artist}</p>
           </div>
         </div>
 
         {/* Playlists List */}
-        <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+        <div className="space-y-2 max-h-56 overflow-y-auto pr-1 no-scrollbar">
           {playlists.map((pl) => {
             const isAlreadyAdded = pl.tracks.some((t) => t.id === track.id) || addedIds.includes(pl.id);
 
@@ -85,21 +105,25 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({ track, i
                 disabled={isAlreadyAdded}
                 className={`w-full flex items-center justify-between p-3.5 rounded-2xl border transition-all text-left ${
                   isAlreadyAdded
-                    ? 'bg-zinc-900/40 border-zinc-800/40 text-zinc-400 cursor-default'
-                    : 'bg-zinc-900/80 hover:bg-zinc-800/80 border-zinc-800/60 text-white hover:border-zinc-700'
+                    ? isLight
+                      ? 'bg-slate-900/5 border-slate-900/10 text-slate-400 cursor-default'
+                      : 'bg-white/[0.03] border-white/10 text-zinc-400 cursor-default'
+                    : isLight
+                    ? 'bg-white/70 hover:bg-white border-slate-900/10 text-slate-900'
+                    : 'bg-white/[0.06] hover:bg-white/10 border-white/10 text-white'
                 }`}
               >
                 <div>
                   <p className="font-medium text-sm">{pl.title}</p>
-                  <p className="text-xs text-zinc-400">{pl.tracks.length} tracks</p>
+                  <p className={`text-xs ${mutedText}`}>{pl.tracks.length} faixas</p>
                 </div>
                 {isAlreadyAdded ? (
                   <span className={`flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-full ${currentAccent.bgClass} text-white`}>
                     <Check className="w-3.5 h-3.5" />
-                    Added
+                    Adicionado
                   </span>
                 ) : (
-                  <Plus className="w-5 h-5 text-zinc-400 group-hover:text-white" />
+                  <Plus className={`w-5 h-5 ${mutedText}`} />
                 )}
               </button>
             );
@@ -111,36 +135,46 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({ track, i
           <form onSubmit={handleCreateAndAdd} className="pt-2 space-y-3">
             <input
               type="text"
-              placeholder="New playlist title..."
+              placeholder="Nome da nova playlist..."
               value={newTitle}
               onChange={(e) => setNewTitle(e.target.value)}
               autoFocus
-              className="w-full px-4 py-3 rounded-2xl bg-zinc-900 border border-zinc-700 text-white placeholder-zinc-500 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
+              className={`w-full px-4 py-3 rounded-2xl border text-base focus:outline-none focus:ring-2 focus:ring-violet-500 ${
+                isLight
+                  ? 'bg-white border-slate-900/15 text-slate-900 placeholder-slate-400'
+                  : 'bg-white/5 border-white/15 text-white placeholder-zinc-500'
+              }`}
             />
             <div className="flex gap-2">
               <button
                 type="button"
                 onClick={() => setShowCreateNew(false)}
-                className="flex-1 py-2.5 rounded-xl bg-zinc-800 text-zinc-300 text-sm font-medium hover:bg-zinc-700"
+                className={`flex-1 py-2.5 rounded-xl border text-sm font-medium ${
+                  isLight ? 'bg-slate-900/5 border-slate-900/10 text-slate-700' : 'bg-white/10 border-white/10 text-zinc-300'
+                }`}
               >
-                Cancel
+                Cancelar
               </button>
               <button
                 type="submit"
                 disabled={!newTitle.trim()}
                 className={`flex-1 py-2.5 rounded-xl text-sm font-medium text-white ${currentAccent.bgClass} disabled:opacity-50`}
               >
-                Create & Add
+                Criar e Adicionar
               </button>
             </div>
           </form>
         ) : (
           <button
             onClick={() => setShowCreateNew(true)}
-            className="w-full py-3 rounded-2xl border border-dashed border-zinc-700 hover:border-zinc-500 text-zinc-300 hover:text-white flex items-center justify-center gap-2 text-sm font-medium transition-colors"
+            className={`w-full py-3 rounded-2xl border border-dashed flex items-center justify-center gap-2 text-sm font-medium transition-colors ${
+              isLight
+                ? 'border-slate-900/20 text-slate-700 hover:bg-slate-900/5'
+                : 'border-white/20 text-zinc-300 hover:text-white hover:bg-white/5'
+            }`}
           >
             <Plus className="w-4 h-4" />
-            Create New Playlist
+            Criar Nova Playlist
           </button>
         )}
       </div>

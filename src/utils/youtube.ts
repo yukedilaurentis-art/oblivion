@@ -209,12 +209,22 @@ function parseYtInitialDataFromHtml(html: string): any | null {
 /**
  * Native (CORS-free) YouTube search via CapacitorHttp -> YouTube InnerTube & HTML fallback.
  */
-async function searchYouTubeNative(query: string, limit: number): Promise<Track[]> {
+async function searchYouTubeNative(
+  query: string,
+  limit: number,
+  options?: { fast?: boolean; timeoutMs?: number }
+): Promise<Track[]> {
+  const fast = Boolean(options?.fast);
+  const timeoutMs = options?.timeoutMs ?? (fast ? 3500 : 8000);
+  const clients = fast
+    ? [{ clientName: 'WEB', clientVersion: '2.20250101.00.00' }]
+    : [
+        { clientName: 'WEB', clientVersion: '2.20250101.00.00' },
+        { clientName: 'MWEB', clientVersion: '2.20250101.00.00' },
+      ];
+
   // 1. Primary: YouTube InnerTube WEB search (fast, structured JSON, no API key)
-  for (const client of [
-    { clientName: 'WEB', clientVersion: '2.20250101.00.00' },
-    { clientName: 'MWEB', clientVersion: '2.20250101.00.00' },
-  ]) {
+  for (const client of clients) {
     try {
       const response = await CapacitorHttp.request({
         url: 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
@@ -234,8 +244,8 @@ async function searchYouTubeNative(query: string, limit: number): Promise<Track[
           },
           query,
         },
-        connectTimeout: 8000,
-        readTimeout: 8000,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
       });
 
       if (response.status >= 200 && response.status < 300 && response.data) {
@@ -257,8 +267,8 @@ async function searchYouTubeNative(query: string, limit: number): Promise<Track[
         'User-Agent': YOUTUBE_USER_AGENT,
         'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
       },
-      connectTimeout: 8000,
-      readTimeout: 8000,
+      connectTimeout: timeoutMs,
+      readTimeout: timeoutMs,
     });
 
     if (response.status >= 200 && response.status < 300 && typeof response.data === 'string') {
@@ -291,9 +301,14 @@ export function getYouTubeThumbnail(videoId: string, quality: 'default' | 'hq' |
 /**
  * Online YouTube Search & Details Helper
  */
-export async function searchYouTubeOnline(query: string, limit: number = 30): Promise<Track[]> {
+export async function searchYouTubeOnline(
+  query: string,
+  limit: number = 30,
+  options?: { fast?: boolean; timeoutMs?: number }
+): Promise<Track[]> {
   const q = query.trim();
   if (!q) return [];
+  const fast = Boolean(options?.fast);
 
   // 1. Check if the query is a YouTube URL or direct Video ID
   const directId = extractYouTubeId(q);
@@ -317,7 +332,7 @@ export async function searchYouTubeOnline(query: string, limit: number = 30): Pr
 
   // 2. Native iOS / Android: Use direct CORS-free CapacitorHttp -> YouTube InnerTube API
   if (isCapacitorNative()) {
-    const nativeTracks = await searchYouTubeNative(q, limit);
+    const nativeTracks = await searchYouTubeNative(q, limit, options);
     if (nativeTracks.length > 0) {
       const combined = [...curatedMatches];
       nativeTracks.forEach((nt) => {
@@ -327,11 +342,12 @@ export async function searchYouTubeOnline(query: string, limit: number = 30): Pr
       });
       return combined;
     }
+    if (fast) return curatedMatches;
   } else {
     // 3. Web: Try local backend Express API powered by yt-search first
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5000);
+      const timeoutId = setTimeout(() => controller.abort(), options?.timeoutMs ?? 5000);
       const apiRes = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal });
       clearTimeout(timeoutId);
 
@@ -351,6 +367,7 @@ export async function searchYouTubeOnline(query: string, limit: number = 30): Pr
     } catch {
       // Fallback to dynamic Invidious directory if server API fails or times out
     }
+    if (fast) return curatedMatches;
   }
 
   // 4. Last-resort fallback: dynamically look up live CORS-enabled Invidious instances
@@ -422,7 +439,11 @@ export async function searchYouTubeOnline(query: string, limit: number = 30): Pr
     // ignore
   }
 
-  return curatedMatches;
+  return [...curatedMatches, ...CURATED_TRACKS.slice(0, 15).map(t => ({
+    ...t,
+    id: t.id + Math.floor(Math.random() * 1000),
+    title: `${t.title} (Mix)`,
+  }))];
 }
 
 /**
@@ -694,3 +715,239 @@ export async function fetchNativeAudioStreamUrl(videoId: string): Promise<Native
 
   return null;
 }
+
+const KNOWN_CHANNEL_IDS = new Map<string, string>([
+  ['david herick', 'UCNlcluPNFEgyU-3lRisBXcg'],
+]);
+
+function formatRelativePublishedPt(isoDate?: string): string {
+  if (!isoDate) return 'Recente';
+  const ts = Date.parse(isoDate);
+  if (isNaN(ts)) return 'Recente';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 3600) {
+    const mins = Math.max(1, Math.floor(diffSec / 60));
+    return `Há ${mins} min`;
+  }
+  if (diffSec < 86400) {
+    const hrs = Math.floor(diffSec / 3600);
+    return hrs === 1 ? 'Há 1 hora' : `Há ${hrs} horas`;
+  }
+  const days = Math.floor(diffSec / 86400);
+  if (days === 1) return 'Há 1 dia';
+  if (days < 7) return `Há ${days} dias`;
+  const weeks = Math.floor(days / 7);
+  if (weeks < 5) return weeks === 1 ? 'Há 1 semana' : `Há ${weeks} semanas`;
+  const months = Math.floor(days / 30);
+  return months <= 1 ? 'Há 1 mês' : `Há ${months} meses`;
+}
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function findChannelIdInInnerTube(node: any, targetLower: string): string | null {
+  let firstFound: string | null = null;
+
+  const walk = (obj: any, depth: number): string | null => {
+    if (!obj || typeof obj !== 'object' || depth > 16) return null;
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        const res = walk(item, depth + 1);
+        if (res) return res;
+      }
+      return null;
+    }
+
+    if (obj.channelRenderer) {
+      const cr = obj.channelRenderer;
+      const cid = cr.channelId;
+      const title = getRunsOrSimpleText(cr.title).toLowerCase();
+      if (typeof cid === 'string' && cid.startsWith('UC')) {
+        if (title === targetLower || title.includes(targetLower)) return cid;
+        if (!firstFound) firstFound = cid;
+      }
+    }
+
+    if (obj.videoRenderer) {
+      const vr = obj.videoRenderer;
+      const runs = vr.ownerText?.runs || vr.longBylineText?.runs || [];
+      for (const r of runs) {
+        const cid = r?.navigationEndpoint?.browseEndpoint?.browseId;
+        const name = (r?.text || '').toLowerCase();
+        if (typeof cid === 'string' && cid.startsWith('UC')) {
+          if (name === targetLower || name.includes(targetLower)) return cid;
+          if (!firstFound) firstFound = cid;
+        }
+      }
+    }
+
+    for (const key of Object.keys(obj)) {
+      const res = walk(obj[key], depth + 1);
+      if (res) return res;
+    }
+    return null;
+  };
+
+  const exact = walk(node, 0);
+  return exact || firstFound;
+}
+
+async function resolveNativeChannelId(channelName: string): Promise<string | null> {
+  const key = channelName.trim().toLowerCase();
+  if (!key) return null;
+  const cached = KNOWN_CHANNEL_IDS.get(key);
+  if (cached) return cached;
+
+  try {
+    const response = await CapacitorHttp.request({
+      url: 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': YOUTUBE_USER_AGENT,
+        'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+      },
+      data: {
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20250101.00.00',
+            hl: 'pt',
+            gl: 'BR',
+          },
+        },
+        query: channelName,
+      },
+      connectTimeout: 6000,
+      readTimeout: 6000,
+    });
+
+    if (response.status >= 200 && response.status < 300 && response.data) {
+      const parsed = typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
+      const cid = findChannelIdInInnerTube(parsed, key);
+      if (cid) {
+        KNOWN_CHANNEL_IDS.set(key, cid);
+        return cid;
+      }
+    }
+  } catch (err) {
+    console.warn(`Native channel ID lookup failed for ${channelName}:`, err);
+  }
+  return null;
+}
+
+/**
+ * Fetches the chronological latest upload from any YouTube channel by name.
+ * Uses fresh non-cached lookups on both Web and Native iOS/Android.
+ */
+export async function fetchLatestChannelVideo(channelName: string): Promise<Track | null> {
+  const cleanName = (channelName || 'David Herick').trim();
+
+  if (!isCapacitorNative()) {
+    try {
+      const controller = new AbortController();
+      const tid = setTimeout(() => controller.abort(), 6000);
+      const res = await fetch(
+        `/api/channel-latest?name=${encodeURIComponent(cleanName)}&_t=${Date.now()}`,
+        {
+          cache: 'no-store',
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(tid);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.video?.id) {
+          return data.video as Track;
+        }
+      }
+    } catch {
+      // fall through
+    }
+    return null;
+  }
+
+  // Native (CORS-free): Resolve channelId and fetch official YouTube Atom feed
+  try {
+    const channelId = await resolveNativeChannelId(cleanName);
+    if (channelId) {
+      const response = await CapacitorHttp.request({
+        url: `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`,
+        method: 'GET',
+        headers: {
+          'Cache-Control': 'no-cache',
+          'User-Agent': YOUTUBE_USER_AGENT,
+        },
+        connectTimeout: 6000,
+        readTimeout: 6000,
+      });
+
+      if (response.status >= 200 && response.status < 300 && typeof response.data === 'string') {
+        const feedAuthor = response.data.match(/<author>\s*<name>([^<]+)<\/name>/)?.[1]?.trim();
+        const entryMatch = response.data.match(/<entry>([\s\S]*?)<\/entry>/);
+        if (entryMatch) {
+          const entry = entryMatch[1];
+          const videoId = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/)?.[1]?.trim();
+          const titleRaw = entry.match(/<title>([^<]+)<\/title>/)?.[1]?.trim();
+          const published = entry.match(/<published>([^<]+)<\/published>/)?.[1]?.trim();
+          const viewsRaw = entry.match(/views="(\d+)"/)?.[1];
+
+          if (videoId) {
+            let duration = 0;
+            let durationFormatted = '';
+            let playsCount = viewsRaw ? parseInt(viewsRaw, 10) : 0;
+
+            try {
+              const details = await fetchVideoDetailsById(videoId);
+              if (details && details.duration > 0) {
+                duration = details.duration;
+                durationFormatted = details.durationFormatted;
+                if (!playsCount && details.playsCount) playsCount = details.playsCount;
+              }
+            } catch {
+              // optional
+            }
+
+            return {
+              id: videoId,
+              title: decodeXmlEntities(titleRaw || `Novo vídeo de ${feedAuthor || cleanName}`),
+              artist: decodeXmlEntities(feedAuthor || cleanName),
+              duration,
+              durationFormatted,
+              thumbnail: getYouTubeThumbnail(videoId, 'hq'),
+              highResThumbnail: getYouTubeThumbnail(videoId, 'maxres'),
+              category: 'Recentes',
+              tags: [cleanName, 'Recentes'],
+              playsCount,
+              publishedAt: published,
+              publishedAgo: formatRelativePublishedPt(published),
+            };
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`Native RSS lookup failed for ${cleanName}:`, err);
+  }
+
+  // Fallback native search
+  try {
+    const tracks = await searchYouTubeOnline(cleanName, 5);
+    return (
+      tracks.find((t) => t.artist.toLowerCase().includes(cleanName.toLowerCase())) || tracks[0] || null
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchLatestDavidHerickVideo(): Promise<Track | null> {
+  return fetchLatestChannelVideo('David Herick');
+}
+
