@@ -1,6 +1,10 @@
+import { CapacitorHttp } from '@capacitor/core';
 import { Track } from '../types/player';
 import { CURATED_TRACKS } from '../data/curatedTracks';
 import { isCapacitorNative } from './native';
+
+const YOUTUBE_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 /**
  * Extracts a YouTube Video ID from various URL formats or returns the string if already an ID.
@@ -51,6 +55,227 @@ export function formatTime(seconds: number): string {
 }
 
 /**
+ * Parse a duration string like "1:23:45" or "03:45" into seconds.
+ */
+function parseDurationToSeconds(text?: string): number {
+  if (!text) return 0;
+  const parts = text
+    .trim()
+    .split(':')
+    .map((p) => parseInt(p.replace(/\D/g, ''), 10));
+  if (parts.some((n) => isNaN(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 1) return parts[0];
+  return 0;
+}
+
+/**
+ * Parse view count strings in Portuguese/English into a rough numeric value.
+ */
+function parseViewCount(text?: string): number {
+  if (!text) return 0;
+  const lower = text.toLowerCase();
+  const numMatch = lower.match(/[\d.,]+/);
+  if (!numMatch) return 0;
+  const raw = numMatch[0];
+
+  if (lower.includes('bi') || /\bb\b/.test(lower)) {
+    return Math.round(parseFloat(raw.replace(',', '.')) * 1_000_000_000) || 0;
+  }
+  if (lower.includes('mi') || /\bm\b/.test(lower)) {
+    return Math.round(parseFloat(raw.replace(',', '.')) * 1_000_000) || 0;
+  }
+  if (lower.includes('mil') || /\bk\b/.test(lower)) {
+    return Math.round(parseFloat(raw.replace(',', '.')) * 1_000) || 0;
+  }
+  return parseInt(raw.replace(/[.,]/g, ''), 10) || 0;
+}
+
+function getRunsOrSimpleText(node: any): string {
+  if (!node) return '';
+  if (typeof node.simpleText === 'string') return node.simpleText;
+  if (Array.isArray(node.runs)) {
+    return node.runs.map((r: any) => r?.text || '').join('');
+  }
+  return '';
+}
+
+/**
+ * Recursively collects YouTube video renderer entries from InnerTube or ytInitialData JSON.
+ */
+function extractTracksFromYouTubeJson(data: any, limit: number): Track[] {
+  const results: Track[] = [];
+  const seen = new Set<string>();
+
+  const pushRenderer = (vr: any) => {
+    if (!vr || results.length >= limit) return;
+    const videoId = vr.videoId;
+    if (typeof videoId !== 'string' || !/^[a-zA-Z0-9_-]{11}$/.test(videoId) || seen.has(videoId)) {
+      return;
+    }
+
+    const title = getRunsOrSimpleText(vr.title) || getRunsOrSimpleText(vr.headline);
+    if (!title) return;
+
+    const artist =
+      getRunsOrSimpleText(vr.ownerText) ||
+      getRunsOrSimpleText(vr.longBylineText) ||
+      getRunsOrSimpleText(vr.shortBylineText) ||
+      'Canal do YouTube';
+
+    const durText =
+      getRunsOrSimpleText(vr.lengthText) ||
+      vr.thumbnailOverlays?.find((o: any) => o?.thumbnailOverlayTimeStatusRenderer)?.thumbnailOverlayTimeStatusRenderer
+        ?.text?.simpleText ||
+      '';
+    const duration = parseDurationToSeconds(durText) || 210;
+
+    const viewText = getRunsOrSimpleText(vr.viewCountText) || getRunsOrSimpleText(vr.shortViewCountText);
+    const playsCount = parseViewCount(viewText) || 50000;
+
+    const thumbs = vr.thumbnail?.thumbnails;
+    const thumbUrl =
+      (Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url : '') ||
+      getYouTubeThumbnail(videoId, 'hq');
+
+    seen.add(videoId);
+    results.push({
+      id: videoId,
+      title,
+      artist,
+      duration,
+      durationFormatted: durText && durText.includes(':') ? durText.trim() : formatTime(duration),
+      thumbnail: thumbUrl.startsWith('//') ? `https:${thumbUrl}` : thumbUrl,
+      highResThumbnail: getYouTubeThumbnail(videoId, 'maxres'),
+      category: 'Pesquisa Online',
+      tags: ['YouTube', artist],
+      playsCount,
+    });
+  };
+
+  const walk = (node: any, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 18 || results.length >= limit) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (results.length >= limit) break;
+        walk(item, depth + 1);
+      }
+      return;
+    }
+    if (node.videoRenderer) {
+      pushRenderer(node.videoRenderer);
+      return;
+    }
+    if (node.compactVideoRenderer) {
+      pushRenderer(node.compactVideoRenderer);
+      return;
+    }
+    if (node.videoWithContextRenderer) {
+      pushRenderer(node.videoWithContextRenderer);
+      return;
+    }
+    for (const key of Object.keys(node)) {
+      if (results.length >= limit) break;
+      walk(node[key], depth + 1);
+    }
+  };
+
+  walk(data, 0);
+  return results;
+}
+
+/**
+ * Extracts `ytInitialData` JSON object from a YouTube search results HTML page.
+ */
+function parseYtInitialDataFromHtml(html: string): any | null {
+  const markers = ['var ytInitialData = ', 'window["ytInitialData"] = ', 'ytInitialData = '];
+  for (const marker of markers) {
+    const start = html.indexOf(marker);
+    if (start === -1) continue;
+    const jsonStart = html.indexOf('{', start + marker.length);
+    if (jsonStart === -1) continue;
+    const end = html.indexOf(';</script>', jsonStart);
+    if (end === -1) continue;
+    try {
+      return JSON.parse(html.slice(jsonStart, end));
+    } catch {
+      // try next marker
+    }
+  }
+  return null;
+}
+
+/**
+ * Native (CORS-free) YouTube search via CapacitorHttp -> YouTube InnerTube & HTML fallback.
+ */
+async function searchYouTubeNative(query: string, limit: number): Promise<Track[]> {
+  // 1. Primary: YouTube InnerTube WEB search (fast, structured JSON, no API key)
+  for (const client of [
+    { clientName: 'WEB', clientVersion: '2.20250101.00.00' },
+    { clientName: 'MWEB', clientVersion: '2.20250101.00.00' },
+  ]) {
+    try {
+      const response = await CapacitorHttp.request({
+        url: 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': YOUTUBE_USER_AGENT,
+          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+        },
+        data: {
+          context: {
+            client: {
+              ...client,
+              hl: 'pt',
+              gl: 'BR',
+            },
+          },
+          query,
+        },
+        connectTimeout: 8000,
+        readTimeout: 8000,
+      });
+
+      if (response.status >= 200 && response.status < 300 && response.data) {
+        const parsed = typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
+        const tracks = extractTracksFromYouTubeJson(parsed, limit);
+        if (tracks.length > 0) return tracks;
+      }
+    } catch (err) {
+      console.warn(`Native InnerTube (${client.clientName}) search fallback:`, err);
+    }
+  }
+
+  // 2. Fallback: Fetch YouTube search HTML and parse ytInitialData directly
+  try {
+    const response = await CapacitorHttp.request({
+      url: `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=pt&gl=BR`,
+      method: 'GET',
+      headers: {
+        'User-Agent': YOUTUBE_USER_AGENT,
+        'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+      },
+      connectTimeout: 8000,
+      readTimeout: 8000,
+    });
+
+    if (response.status >= 200 && response.status < 300 && typeof response.data === 'string') {
+      const ytData = parseYtInitialDataFromHtml(response.data);
+      if (ytData) {
+        const tracks = extractTracksFromYouTubeJson(ytData, limit);
+        if (tracks.length > 0) return tracks;
+      }
+    }
+  } catch (err) {
+    console.warn('Native YouTube HTML search fallback failed:', err);
+  }
+
+  return [];
+}
+
+/**
  * Get YouTube Thumbnail URLs
  */
 export function getYouTubeThumbnail(videoId: string, quality: 'default' | 'hq' | 'maxres' = 'maxres'): string {
@@ -64,7 +289,7 @@ export function getYouTubeThumbnail(videoId: string, quality: 'default' | 'hq' |
 }
 
 /**
- * Online YouTube Search & Details Helper using public Invidious & Piped APIs
+ * Online YouTube Search & Details Helper
  */
 export async function searchYouTubeOnline(query: string, limit: number = 30): Promise<Track[]> {
   const q = query.trim();
@@ -90,11 +315,23 @@ export async function searchYouTubeOnline(query: string, limit: number = 30): Pr
       t.tags?.some((tag) => tag.toLowerCase().includes(qLower))
   );
 
-  // First try local backend Express API powered by yt-search (web only)
-  if (!isCapacitorNative()) {
+  // 2. Native iOS / Android: Use direct CORS-free CapacitorHttp -> YouTube InnerTube API
+  if (isCapacitorNative()) {
+    const nativeTracks = await searchYouTubeNative(q, limit);
+    if (nativeTracks.length > 0) {
+      const combined = [...curatedMatches];
+      nativeTracks.forEach((nt) => {
+        if (!combined.some((c) => c.id === nt.id)) {
+          combined.push(nt);
+        }
+      });
+      return combined;
+    }
+  } else {
+    // 3. Web: Try local backend Express API powered by yt-search first
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4000);
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
       const apiRes = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal });
       clearTimeout(timeoutId);
 
@@ -111,170 +348,88 @@ export async function searchYouTubeOnline(query: string, limit: number = 30): Pr
           return combined;
         }
       }
-    } catch (err) {
-      // Fallback to Invidious / Piped if server API fails or times out
+    } catch {
+      // Fallback to dynamic Invidious directory if server API fails or times out
     }
   }
 
-  const invidiousInstances = [
-    'https://inv.tux.pizza/api/v1',
-    'https://invidious.nerdvpn.de/api/v1',
-    'https://yewtu.be/api/v1',
-    'https://invidious.drgns.space/api/v1',
-    'https://invidious.jing.rocks/api/v1',
-    'https://invidious.fdn.fr/api/v1',
-    'https://yt.drgnz.club/api/v1',
-  ];
-
-  const pipedInstances = [
-    'https://pipedapi.kavin.rocks',
-    'https://api.piped.privacydev.net',
-    'https://pipedapi.mha.fi',
-    'https://piped-api.garudalinux.org',
-    'https://pipedapi.us.projectsegfau.lt',
-    'https://api.piped.projectsegfau.lt',
-  ];
-
-  let items: any[] = [];
-
-  // Try Invidious search first
-  for (const endpoint of invidiousInstances) {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
-
-      const res = await fetch(`${endpoint}/search?q=${encodeURIComponent(q)}&type=video`, {
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data) && data.length > 0) {
-          items = data.map((item) => ({
-            id: item.videoId,
-            title: item.title,
-            artist: item.author || item.artist || 'Artista',
-            authorId: item.authorId || item.authorUrl?.split('/').pop(),
-            duration: item.lengthSeconds || 210,
-            views: item.viewCount || 100000,
-            thumbnail: item.videoThumbnails?.[0]?.url || getYouTubeThumbnail(item.videoId, 'hq'),
-          }));
-          break;
-        }
-      }
-    } catch (e) {
-      // try next invidious instance
-    }
-  }
-
-  // Fallback to Piped API if Invidious returned empty
-  if (items.length === 0) {
-    for (const endpoint of pipedInstances) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3500);
-
-        const res = await fetch(`${endpoint}/search?q=${encodeURIComponent(q)}&filter=music_songs`, {
-          signal: controller.signal,
-        });
-        clearTimeout(timeoutId);
-
-        if (res.ok) {
-          const data = await res.json();
-          if (data && Array.isArray(data.items) && data.items.length > 0) {
-            items = data.items.map((item) => {
-              const videoId = extractYouTubeId(item.url) || item.url.replace('/watch?v=', '');
-              return {
-                id: videoId,
-                title: item.title || 'Música Online',
-                artist: item.uploaderName || item.channelTitle || item.artist || 'Artista',
-                authorId: item.uploaderUrl?.split('/').pop(),
-                duration: item.duration > 0 ? item.duration : 210,
-                views: item.views || 100000,
-                thumbnail: item.thumbnail || getYouTubeThumbnail(videoId, 'hq'),
-              };
-            });
-            break;
-          }
-        }
-      } catch (e) {
-        // try next piped
-      }
-    }
-  }
-
-  // Fallback Piped video filter
-  if (items.length === 0) {
-    for (const endpoint of pipedInstances) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3500);
-
-        const res = await fetch(`${endpoint}/search?q=${encodeURIComponent(q)}&filter=videos`, {
-          signal: controller.signal,
-        });
-        clearTimeout(timeoutId);
-
-        if (res.ok) {
-          const data = await res.json();
-          if (data && Array.isArray(data.items) && data.items.length > 0) {
-            items = data.items.map((item) => {
-              const videoId = extractYouTubeId(item.url) || item.url.replace('/watch?v=', '');
-              return {
-                id: videoId,
-                title: item.title || 'Música Online',
-                artist: item.uploaderName || item.channelTitle || item.artist || 'Artista',
-                authorId: item.uploaderUrl?.split('/').pop(),
-                duration: item.duration > 0 ? item.duration : 210,
-                views: item.views || 100000,
-                thumbnail: item.thumbnail || getYouTubeThumbnail(videoId, 'hq'),
-              };
-            });
-            break;
-          }
-        }
-      } catch (e) {
-        // try next
-      }
-    }
-  }
-
-  if (items.length > 0) {
-    const liveTracks: Track[] = items.slice(0, limit).map((item) => {
-      const videoId = item.id;
-      return {
-        id: videoId,
-        title: item.title || 'Música Real',
-        artist: item.artist || 'Artista do YouTube',
-        duration: item.duration || 210,
-        durationFormatted: formatTime(item.duration || 210),
-        thumbnail: item.thumbnail || getYouTubeThumbnail(videoId, 'hq'),
-        highResThumbnail: getYouTubeThumbnail(videoId, 'maxres'),
-        category: 'Pesquisa Online',
-        tags: ['YouTube', 'Real Track', item.artist],
-        playsCount: item.views || 100000,
-      };
+  // 4. Last-resort fallback: dynamically look up live CORS-enabled Invidious instances
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    const dirRes = await fetch('https://api.invidious.io/instances.json?sort_by=type,users', {
+      signal: controller.signal,
     });
+    clearTimeout(timeoutId);
 
-    // Deduplicate
-    const combined = [...curatedMatches];
-    liveTracks.forEach((lt) => {
-      if (!combined.some((c) => c.id === lt.id)) {
-        combined.push(lt);
+    if (dirRes.ok) {
+      const entries = await dirRes.json();
+      const candidates: string[] = [];
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          const info = entry?.[1];
+          if (info?.type === 'https' && info?.api && info?.cors && info?.uri) {
+            candidates.push(`${String(info.uri).replace(/\/$/, '')}/api/v1`);
+          }
+          if (candidates.length >= 4) break;
+        }
       }
-    });
-    return combined;
+
+      for (const endpoint of candidates) {
+        try {
+          const c = new AbortController();
+          const tid = setTimeout(() => c.abort(), 3500);
+          const res = await fetch(`${endpoint}/search?q=${encodeURIComponent(q)}&type=video`, {
+            signal: c.signal,
+          });
+          clearTimeout(tid);
+
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data) && data.length > 0) {
+              const liveTracks: Track[] = data.slice(0, limit).map((item: any) => {
+                const videoId = item.videoId;
+                const dur = item.lengthSeconds || 210;
+                return {
+                  id: videoId,
+                  title: item.title || 'Música Real',
+                  artist: item.author || item.artist || 'Artista do YouTube',
+                  duration: dur,
+                  durationFormatted: formatTime(dur),
+                  thumbnail: item.videoThumbnails?.[0]?.url || getYouTubeThumbnail(videoId, 'hq'),
+                  highResThumbnail: getYouTubeThumbnail(videoId, 'maxres'),
+                  category: 'Pesquisa Online',
+                  tags: ['YouTube', item.author || 'Real Track'],
+                  playsCount: item.viewCount || 100000,
+                };
+              });
+
+              const combined = [...curatedMatches];
+              liveTracks.forEach((lt) => {
+                if (!combined.some((c) => c.id === lt.id)) {
+                  combined.push(lt);
+                }
+              });
+              return combined;
+            }
+          }
+        } catch {
+          // try next live instance
+        }
+      }
+    }
+  } catch {
+    // ignore
   }
 
   return curatedMatches;
 }
 
 /**
- * Fetch video details by YouTube ID via Invidious/Piped API
+ * Fetch video details by YouTube ID (backend on web, direct oEmbed + InnerTube player on native)
  */
 export async function fetchVideoDetailsById(videoId: string): Promise<Track | null> {
-  // Try backend server endpoint (web only)
+  // Web backend endpoint
   if (!isCapacitorNative()) {
     try {
       const controller = new AbortController();
@@ -287,47 +442,89 @@ export async function fetchVideoDetailsById(videoId: string): Promise<Track | nu
           return data;
         }
       }
-    } catch (e) {
-      // ignore
+    } catch {
+      // continue to direct YouTube oEmbed
     }
   }
 
-  const invidiousEndpoints = [
-    `https://inv.tux.pizza/api/v1/videos/${videoId}`,
-    `https://invidious.nerdvpn.de/api/v1/videos/${videoId}`,
-    `https://yewtu.be/api/v1/videos/${videoId}`,
-  ];
-
-  for (const endpoint of invidiousEndpoints) {
+  // Native: try YouTube InnerTube player for full metadata (title, author, duration, views)
+  if (isCapacitorNative()) {
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      const response = await CapacitorHttp.request({
+        url: 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': YOUTUBE_USER_AGENT,
+        },
+        data: {
+          context: {
+            client: {
+              clientName: 'WEB',
+              clientVersion: '2.20250101.00.00',
+              hl: 'pt',
+              gl: 'BR',
+            },
+          },
+          videoId,
+        },
+        connectTimeout: 6000,
+        readTimeout: 6000,
+      });
 
-      const res = await fetch(endpoint, { signal: controller.signal });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const data = await res.json();
-        const duration = data.lengthSeconds || 210;
-        return {
-          id: videoId,
-          title: data.title || 'Música do YouTube',
-          artist: data.author || 'Canal do YouTube',
-          duration,
-          durationFormatted: formatTime(duration),
-          thumbnail: getYouTubeThumbnail(videoId, 'hq'),
-          highResThumbnail: getYouTubeThumbnail(videoId, 'maxres'),
-          category: 'Link do YouTube',
-          tags: ['YouTube', 'Importado'],
-          playsCount: data.viewCount || 50000,
-        };
+      if (response.status >= 200 && response.status < 300 && response.data) {
+        const parsed = typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
+        const vd = parsed?.videoDetails;
+        if (vd?.title) {
+          const duration = parseInt(vd.lengthSeconds || '210', 10) || 210;
+          return {
+            id: videoId,
+            title: vd.title,
+            artist: vd.author || 'Canal do YouTube',
+            duration,
+            durationFormatted: formatTime(duration),
+            thumbnail: getYouTubeThumbnail(videoId, 'hq'),
+            highResThumbnail: getYouTubeThumbnail(videoId, 'maxres'),
+            category: 'Link do YouTube',
+            tags: ['YouTube', 'Importado'],
+            playsCount: parseInt(vd.viewCount || '50000', 10) || 50000,
+          };
+        }
       }
-    } catch (e) {
-      // try next endpoint
+    } catch {
+      // fallback to oEmbed
     }
   }
 
-  // Fallback track construction if API calls timeout
+  // Official YouTube oEmbed endpoint (CORS-enabled including capacitor://localhost)
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    const res = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timeoutId);
+    if (res.ok) {
+      const data = await res.json();
+      return {
+        id: videoId,
+        title: data.title || 'Vídeo do YouTube',
+        artist: data.author_name || 'Canal do YouTube',
+        duration: 210,
+        durationFormatted: '03:30',
+        thumbnail: data.thumbnail_url || getYouTubeThumbnail(videoId, 'hq'),
+        highResThumbnail: getYouTubeThumbnail(videoId, 'maxres'),
+        category: 'Link do YouTube',
+        tags: ['YouTube', 'Importado'],
+        playsCount: 50000,
+      };
+    }
+  } catch {
+    // ignore
+  }
+
+  // Minimal valid track fallback so direct URL paste always plays
   return {
     id: videoId,
     title: `Vídeo do YouTube (${videoId})`,
@@ -358,14 +555,13 @@ export async function fetchLiveCategoryTracks(query: string, limit: number = 10)
 }
 
 /**
- * Fetch channel/artist tracks using Invidious/Piped channel API
+ * Fetch channel/artist tracks
  */
 export async function fetchChannelTracks(artistNameOrId: string): Promise<Track[]> {
   try {
     const tracks = await searchYouTubeOnline(`${artistNameOrId} músicas`, 20);
     return tracks;
-  } catch (e) {
+  } catch {
     return [];
   }
 }
-

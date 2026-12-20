@@ -34,7 +34,6 @@ jobs:
       LANG: en_US.UTF-8
       LC_ALL: en_US.UTF-8
       COCOAPODS_DISABLE_STATS: "true"
-      KEYCHAIN_PATH: ${{ runner.temp }}/ios-build.keychain-db
 
     steps:
       - name: Checkout repository
@@ -393,6 +392,7 @@ jobs:
           IOS_KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
         run: |
           set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/ios-build.keychain-db"
           CERT_PATH="${RUNNER_TEMP}/build_certificate.p12"
           PROFILE_PATH="${RUNNER_TEMP}/build_profile.mobileprovision"
           KC_PASS="${IOS_KEYCHAIN_PASSWORD:-$(openssl rand -base64 24)}"
@@ -605,6 +605,7 @@ jobs:
       - name: Cleanup temporary keychain and provisioning profile
         if: always() && steps.signing.outputs.signed == 'true'
         run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/ios-build.keychain-db"
           rm -f "$KEYCHAIN_PATH" "${RUNNER_TEMP}/build_certificate.p12" "${RUNNER_TEMP}/build_profile.mobileprovision" "${RUNNER_TEMP}/profile.plist"
           if [ -n "${{ steps.import_signing.outputs.profile_uuid }}" ]; then
             rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${{ steps.import_signing.outputs.profile_uuid }}.mobileprovision"

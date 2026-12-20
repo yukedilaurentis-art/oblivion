@@ -270,16 +270,21 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ),
         ]);
 
+        const paraVoceFiltered = paraVoceRaw.filter((t) => t.id && !excludeSet.has(t.id));
         const sectionData: HomeOverviewData['sections'] = {};
+        let totalTracks = paraVoceFiltered.length;
         sectionResults.forEach((entry) => {
           sectionData[entry.key] = entry.tracks;
+          totalTracks += entry.tracks.length;
         });
 
         setHomeOverviewData({
-          paraVoce: paraVoceRaw.filter((t) => t.id && !excludeSet.has(t.id)),
+          paraVoce: paraVoceFiltered,
           sections: sectionData,
         });
-        setIsHomeLoaded(true);
+        if (totalTracks > 0) {
+          setIsHomeLoaded(true);
+        }
         return;
       }
 
