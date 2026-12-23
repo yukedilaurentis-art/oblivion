@@ -16,13 +16,9 @@ concurrency:
 
 jobs:
   build-apk:
-    name: Build Android APK (Capacitor 6)
+    name: Build, Validate & Release Android APK (Capacitor 6)
     runs-on: ubuntu-latest
-
-    env:
-      APP_NAME: Oblivion
-      APK_NAME: Oblivion-Reader.apk
-      RELEASE_TAG: android-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -39,17 +35,67 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Read app metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            let meta = {};
+            try { meta = JSON.parse(fs.readFileSync("metadata.json", "utf8")); } catch {}
+            const capRaw = fs.readFileSync("capacitor.config.ts", "utf8");
+            const appIdMatch = capRaw.match(/appId\s*:\s*[\x27"]([^\x27"]+)[\x27"]/);
+            const appNameMatch = capRaw.match(/appName\s*:\s*[\x27"]([^\x27"]+)[\x27"]/);
+
+            const appName = (appNameMatch?.[1] || meta.name || "Oblivion").trim();
+            const appSlug = appName.replace(/[^a-zA-Z0-9_-]+/g, "") || "Oblivion";
+            const bundleId = (appIdMatch?.[1] || "com.app.oblivion").trim();
+            const appVersion = (pkg.version || "1.0.0").trim();
+
+            const lines = [
+              `app_name=${appName}`,
+              `app_slug=${appSlug}`,
+              `apk_file=${appSlug}.apk`,
+              `bundle_id=${bundleId}`,
+              `app_version=${appVersion}`,
+            ];
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n");
+            console.log(lines.join("\n"));
+          '
+
+      - name: Detect Android keystore signing secrets
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && \
+             [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && \
+             [ -n "${ANDROID_KEY_ALIAS}" ] && \
+             [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "signed_release=true" >> "$GITHUB_OUTPUT"
+            echo "Android keystore secrets detected: building signed Release APK."
+          else
+            echo "signed_release=false" >> "$GITHUB_OUTPUT"
+            echo "No keystore secrets configured: building installable Debug APK."
+          fi
+
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
       - name: Build web app
-        run: npm run build
+        run: npx vite build
 
       - name: Install Capacitor 6 Android (CI only)
         run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
 
       - name: Add and sync Android platform
         run: |
+          set -euo pipefail
           if [ ! -d "android" ]; then
             npx cap add android
           fi
@@ -57,6 +103,7 @@ jobs:
 
       - name: Validate embedded web bundle and config
         run: |
+          set -euo pipefail
           if [ ! -s "android/app/src/main/assets/public/index.html" ]; then
             echo "ERROR: android/app/src/main/assets/public/index.html missing or empty"
             exit 1
@@ -78,16 +125,124 @@ jobs:
           print("OK: Android assets and capacitor.config.json validated (no remote server.url)")
           PY
 
-      - name: Update Android versionCode and versionName
+      - name: Configure Android permissions, icons, and version
         env:
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
+          set -euo pipefail
+
+          # 1. Patch AndroidManifest.xml permissions idempotently
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          manifest_path = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          text = manifest_path.read_text(encoding="utf-8")
+
+          required_permissions = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.WAKE_LOCK",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+          ]
+          missing = [
+              f'    <uses-permission android:name="{perm}" />'
+              for perm in required_permissions
+              if perm not in text
+          ]
+          if missing:
+              text = re.sub(
+                  r'(</manifest>)',
+                  "\n".join(missing) + "\n\\1",
+                  text,
+                  count=1,
+              )
+
+          if "android:usesCleartextTraffic=" not in text:
+              text = text.replace(
+                  "<application",
+                  '<application android:usesCleartextTraffic="true"',
+                  1,
+              )
+
+          manifest_path.write_text(text, encoding="utf-8")
+          print("OK: AndroidManifest.xml permissions patched")
+          PY
+
+          # 2. Patch Android strings.xml app name
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          app_name = os.environ["APP_NAME"]
+          strings_path = pathlib.Path("android/app/src/main/res/values/strings.xml")
+          if strings_path.exists():
+              text = strings_path.read_text(encoding="utf-8")
+              text = re.sub(
+                  r'(<string name="app_name">)[^<]*(</string>)',
+                  rf'\g<1>{app_name}\g<2>',
+                  text,
+              )
+              text = re.sub(
+                  r'(<string name="title_activity_main">)[^<]*(</string>)',
+                  rf'\g<1>{app_name}\g<2>',
+                  text,
+              )
+              strings_path.write_text(text, encoding="utf-8")
+              print(f"OK: strings.xml updated to {app_name}")
+          PY
+
+          # 3. Generate launcher icons from public/icon.png if available
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            (async () => {
+              try {
+                const src = ["public/icon.png", "public/icon-512.png"].find((p) => fs.existsSync(p));
+                if (!src) {
+                  console.log("No custom icon PNG found, keeping Capacitor default icons.");
+                  return;
+                }
+                const sharp = require("sharp");
+                const resDir = "android/app/src/main/res";
+                const anydpi = path.join(resDir, "mipmap-anydpi-v26");
+                if (fs.existsSync(anydpi)) {
+                  fs.rmSync(anydpi, { recursive: true, force: true });
+                }
+                const sizes = [
+                  ["mipmap-mdpi", 48],
+                  ["mipmap-hdpi", 72],
+                  ["mipmap-xhdpi", 96],
+                  ["mipmap-xxhdpi", 144],
+                  ["mipmap-xxxhdpi", 192],
+                ];
+                for (const [folder, size] of sizes) {
+                  const dir = path.join(resDir, folder);
+                  fs.mkdirSync(dir, { recursive: true });
+                  const buf = await sharp(src).resize(size, size).png().toBuffer();
+                  fs.writeFileSync(path.join(dir, "ic_launcher.png"), buf);
+                  fs.writeFileSync(path.join(dir, "ic_launcher_round.png"), buf);
+                  fs.writeFileSync(path.join(dir, "ic_launcher_foreground.png"), buf);
+                }
+                console.log("OK: Generated Android mipmap icons from " + src);
+              } catch (err) {
+                console.warn("Skipping custom Android icon generation:", err?.message || err);
+              }
+            })();
+          '
+
+          # 4. Update versionCode and versionName in build.gradle
           python3 - <<'PY'
           import os
           import pathlib
           import re
 
           build_num = os.environ["BUILD_NUMBER"]
+          app_ver = os.environ["APP_VERSION"]
           gradle_path = pathlib.Path("android/app/build.gradle")
           content = gradle_path.read_text(encoding="utf-8")
 
@@ -99,67 +254,135 @@ jobs:
           )
           content, c2 = re.subn(
               r'(\bversionName\s+)"[^"]*"',
-              rf'\g<1>"1.0.{build_num}"',
+              rf'\g<1>"{app_ver}.{build_num}"',
               content,
               count=1,
           )
           if c1 == 0 or c2 == 0:
               raise SystemExit(f"Failed to patch build.gradle (versionCode={c1}, versionName={c2})")
           gradle_path.write_text(content, encoding="utf-8")
-          print(f"Patched android/app/build.gradle: versionCode={build_num}, versionName=1.0.{build_num}")
+          print(f"OK: Patched build.gradle: versionCode={build_num}, versionName={app_ver}.{build_num}")
           PY
 
-      - name: Build Debug APK
+      - name: Build Signed Release APK (when keystore secrets configured)
+        if: steps.signing.outputs.signed_release == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          KEYSTORE_FILE="${RUNNER_TEMP}/release-keystore.jks"
+          echo -n "$ANDROID_KEYSTORE_BASE64" | base64 --decode -o "$KEYSTORE_FILE"
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon \
+            -Pandroid.injected.signing.store.file="$KEYSTORE_FILE" \
+            -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+
+      - name: Build Debug APK (installable without keystore)
+        if: steps.signing.outputs.signed_release != 'true'
+        run: |
+          set -euo pipefail
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - name: Stage final APK
+      - name: Stage and validate final APK
+        id: apk
+        env:
+          APK_FILE: ${{ steps.meta.outputs.apk_file }}
+          SIGNED_RELEASE: ${{ steps.signing.outputs.signed_release }}
         run: |
-          APK_SRC=$(find android/app/build/outputs/apk/debug -maxdepth 2 -name "*.apk" | head -n 1)
+          set -euo pipefail
+          if [ "$SIGNED_RELEASE" = "true" ]; then
+            APK_SRC=$(find android/app/build/outputs/apk/release -maxdepth 2 -name "*.apk" | head -n 1 || true)
+          else
+            APK_SRC=$(find android/app/build/outputs/apk/debug -maxdepth 2 -name "*.apk" | head -n 1 || true)
+          fi
+
           if [ -z "$APK_SRC" ] || [ ! -s "$APK_SRC" ]; then
             echo "ERROR: Built APK not found or empty"
             exit 1
           fi
-          cp "$APK_SRC" "$APK_NAME"
-          ls -lh "$APK_NAME"
+
+          cp "$APK_SRC" "$APK_FILE"
+          unzip -t "$APK_FILE" >/dev/null
+          if ! unzip -Z1 "$APK_FILE" | grep -Eq "^assets/public/index\.html$"; then
+            echo "ERROR: Embedded assets/public/index.html missing inside $APK_FILE"
+            exit 1
+          fi
+
+          APK_SIZE=$(stat -c%s "$APK_FILE")
+          APK_SHA256=$(sha256sum "$APK_FILE" | awk '{print $1}')
+          echo "apk_file=$APK_FILE" >> "$GITHUB_OUTPUT"
+          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK_FILE"
+          echo "OK: Validated $APK_FILE ($APK_SIZE bytes, SHA-256: $APK_SHA256)"
+
+      - name: Cleanup temporary keystore
+        if: always() && steps.signing.outputs.signed_release == 'true'
+        run: rm -f "${RUNNER_TEMP}/release-keystore.jks"
+
+      - name: Prepare GitHub Release metadata
+        id: release_meta
+        env:
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
+          SIGNED_RELEASE: ${{ steps.signing.outputs.signed_release }}
+          APK_FILE: ${{ steps.apk.outputs.apk_file }}
+          APK_SIZE: ${{ steps.apk.outputs.apk_size }}
+          APK_SHA256: ${{ steps.apk.outputs.apk_sha256 }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          TAG="v${APP_VERSION}-android.${RUN_NUM}"
+          if [ "$SIGNED_RELEASE" = "true" ]; then
+            BUILD_TYPE="Release Assinado"
+            INSTALL_NOTE="APK Release assinado com keystore configurado nos GitHub Secrets. Instale normalmente no Android."
+          else
+            BUILD_TYPE="Debug Instalável"
+            INSTALL_NOTE="APK assinado com chave de debug padrão do Android (pronto para instalar direto no celular Android; ative 'Instalar apps desconhecidos' se solicitado)."
+          fi
+
+          NAME="${APP_NAME} v${APP_VERSION} (Android Build #${RUN_NUM} - ${BUILD_TYPE})"
+          cat > release_notes_android.md <<EOF
+          ## ${APP_NAME} — Android APK (${BUILD_TYPE})
+
+          - **Arquivo:** \`${APK_FILE}\`
+          - **Versão:** \`${APP_VERSION}.${RUN_NUM}\` (Build \`${RUN_NUM}\`)
+          - **Package ID:** \`${BUNDLE_ID}\`
+          - **Tamanho:** ${APK_SIZE} bytes
+          - **SHA-256:** \`${APK_SHA256}\`
+
+          ### Instalação
+          ${INSTALL_NOTE}
+          EOF
+
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_name=$NAME" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ env.APK_NAME }}
-          path: ${{ env.APK_NAME }}
+          name: ${{ steps.apk.outputs.apk_file }}
+          path: ${{ steps.apk.outputs.apk_file }}
           if-no-files-found: error
 
-      - name: Publish to fixed GitHub Release (android-latest)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUILD_NUMBER: ${{ github.run_number }}
-        run: |
-          NOTES="Build Android automático v1.0.${BUILD_NUMBER} (Capacitor 6, 100% embutido)."
-          attempt=1
-          max_attempts=3
-          while [ "$attempt" -le "$max_attempts" ]; do
-            echo "Release upload attempt ${attempt}/${max_attempts}..."
-            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-              if gh release upload "$RELEASE_TAG" "$APK_NAME" --clobber && \
-                 gh release edit "$RELEASE_TAG" --title "${APP_NAME} Android Latest (v1.0.${BUILD_NUMBER})" --notes "$NOTES"; then
-                echo "Updated release ${RELEASE_TAG} successfully."
-                exit 0
-              fi
-            else
-              if gh release create "$RELEASE_TAG" "$APK_NAME" \
-                 --title "${APP_NAME} Android Latest (v1.0.${BUILD_NUMBER})" \
-                 --notes "$NOTES" \
-                 --latest=false; then
-                echo "Created release ${RELEASE_TAG} successfully."
-                exit 0
-              fi
-            fi
-            echo "Attempt ${attempt} failed, retrying in 5s..."
-            sleep 5
-            attempt=$((attempt + 1))
-          done
-          echo "ERROR: Failed to publish Android release after ${max_attempts} attempts."
-          exit 1
+      - name: Publish Android APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ github.token }}
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          name: ${{ steps.release_meta.outputs.release_name }}
+          body_path: release_notes_android.md
+          files: ${{ steps.apk.outputs.apk_file }}
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          make_latest: "true"

@@ -10,6 +10,10 @@ const config: CapacitorConfig = {
     allowsLinkPreview: false,
     scrollEnabled: true,
   },
+  android: {
+    backgroundColor: '#000000',
+    allowMixedContent: true,
+  },
   server: {
     hostname: 'localhost',
     androidScheme: 'https',
