@@ -125,15 +125,16 @@ jobs:
           print("OK: Android assets and capacitor.config.json validated (no remote server.url)")
           PY
 
-      - name: Configure Android permissions, icons, and version
+      - name: Optimize Android native runtime (Manifest, Dark Theme, WebView & Icons)
         env:
           APP_NAME: ${{ steps.meta.outputs.app_name }}
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
 
-          # 1. Patch AndroidManifest.xml permissions idempotently
+          # 1. Patch AndroidManifest.xml (permissions, speech query, hardware acceleration)
           python3 - <<'PY'
           import pathlib
           import re
@@ -161,25 +162,39 @@ jobs:
                   count=1,
               )
 
-          if "android:usesCleartextTraffic=" not in text:
-              text = text.replace(
-                  "<application",
-                  '<application android:usesCleartextTraffic="true"',
-                  1,
+          if "android.speech.RecognitionService" not in text:
+              queries_block = (
+                  "    <queries>\n"
+                  "        <intent>\n"
+                  '            <action android:name="android.speech.RecognitionService" />\n'
+                  "        </intent>\n"
+                  "    </queries>\n"
               )
+              text = re.sub(r'(</manifest>)', queries_block + r'\1', text, count=1)
+
+          for attr, val in [
+              ("android:usesCleartextTraffic", "true"),
+              ("android:hardwareAccelerated", "true"),
+              ("android:largeHeap", "true"),
+          ]:
+              if attr not in text:
+                  text = text.replace("<application", f'<application {attr}="{val}"', 1)
 
           manifest_path.write_text(text, encoding="utf-8")
-          print("OK: AndroidManifest.xml permissions patched")
+          print("OK: AndroidManifest.xml optimized for audio/video playback and voice search")
           PY
 
-          # 2. Patch Android strings.xml app name
+          # 2. Patch Android strings.xml & dark OLED styles/colors
           python3 - <<'PY'
           import os
           import pathlib
           import re
 
           app_name = os.environ["APP_NAME"]
-          strings_path = pathlib.Path("android/app/src/main/res/values/strings.xml")
+          values_dir = pathlib.Path("android/app/src/main/res/values")
+          values_dir.mkdir(parents=True, exist_ok=True)
+
+          strings_path = values_dir / "strings.xml"
           if strings_path.exists():
               text = strings_path.read_text(encoding="utf-8")
               text = re.sub(
@@ -193,10 +208,105 @@ jobs:
                   text,
               )
               strings_path.write_text(text, encoding="utf-8")
-              print(f"OK: strings.xml updated to {app_name}")
+
+          colors_path = values_dir / "colors.xml"
+          colors_path.write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<resources>\n'
+              '    <color name="colorPrimary">#000000</color>\n'
+              '    <color name="colorPrimaryDark">#000000</color>\n'
+              '    <color name="colorAccent">#9333EA</color>\n'
+              '</resources>\n',
+              encoding="utf-8",
+          )
+
+          styles_path = values_dir / "styles.xml"
+          styles_path.write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<resources>\n'
+              '    <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">\n'
+              '        <item name="colorPrimary">@color/colorPrimary</item>\n'
+              '        <item name="colorPrimaryDark">@color/colorPrimaryDark</item>\n'
+              '        <item name="colorAccent">@color/colorAccent</item>\n'
+              '        <item name="android:windowBackground">@color/colorPrimary</item>\n'
+              '        <item name="android:statusBarColor">@color/colorPrimary</item>\n'
+              '        <item name="android:navigationBarColor">@color/colorPrimary</item>\n'
+              '        <item name="android:windowLightStatusBar">false</item>\n'
+              '    </style>\n'
+              '    <style name="AppTheme.NoActionBar" parent="AppTheme">\n'
+              '        <item name="windowActionBar">false</item>\n'
+              '        <item name="windowNoTitle">true</item>\n'
+              '        <item name="android:background">@null</item>\n'
+              '    </style>\n'
+              '    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">\n'
+              '        <item name="android:background">@color/colorPrimary</item>\n'
+              '        <item name="windowSplashScreenBackground">@color/colorPrimary</item>\n'
+              '        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>\n'
+              '    </style>\n'
+              '</resources>\n',
+              encoding="utf-8",
+          )
+          print(f"OK: Updated strings.xml, colors.xml, and pure dark styles.xml for {app_name}")
           PY
 
-          # 3. Generate launcher icons from public/icon.png if available
+          # 3. Optimize MainActivity.java for Android WebView media autoplay, hardware rendering, and dark system bars
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          bundle_id = os.environ["BUNDLE_ID"]
+          pkg_dir = pathlib.Path("android/app/src/main/java") / pathlib.Path(*bundle_id.split("."))
+          main_act = pkg_dir / "MainActivity.java"
+          if not main_act.exists():
+              matches = list(pathlib.Path("android/app/src/main/java").rglob("MainActivity.java"))
+              if not matches:
+                  raise SystemExit("ERROR: MainActivity.java not found")
+              main_act = matches[0]
+              rel = main_act.parent.relative_to("android/app/src/main/java")
+              bundle_id = ".".join(rel.parts)
+
+          main_act.write_text(
+              f"package {bundle_id};\n\n"
+              "import android.graphics.Color;\n"
+              "import android.os.Bundle;\n"
+              "import android.view.View;\n"
+              "import android.view.Window;\n"
+              "import android.webkit.WebSettings;\n"
+              "import android.webkit.WebView;\n"
+              "import androidx.core.view.WindowInsetsControllerCompat;\n"
+              "import com.getcapacitor.BridgeActivity;\n\n"
+              "public class MainActivity extends BridgeActivity {\n"
+              "    @Override\n"
+              "    public void onCreate(Bundle savedInstanceState) {\n"
+              "        super.onCreate(savedInstanceState);\n"
+              "        Window window = getWindow();\n"
+              "        window.setStatusBarColor(Color.BLACK);\n"
+              "        window.setNavigationBarColor(Color.BLACK);\n"
+              "        WindowInsetsControllerCompat controller = new WindowInsetsControllerCompat(window, window.getDecorView());\n"
+              "        controller.setAppearanceLightStatusBars(false);\n"
+              "        controller.setAppearanceLightNavigationBars(false);\n"
+              "    }\n\n"
+              "    @Override\n"
+              "    public void onStart() {\n"
+              "        super.onStart();\n"
+              "        if (this.bridge != null && this.bridge.getWebView() != null) {\n"
+              "            WebView webView = this.bridge.getWebView();\n"
+              "            webView.setBackgroundColor(Color.BLACK);\n"
+              "            webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);\n"
+              "            WebSettings settings = webView.getSettings();\n"
+              "            settings.setMediaPlaybackRequiresUserGesture(false);\n"
+              "            settings.setDomStorageEnabled(true);\n"
+              "            settings.setDatabaseEnabled(true);\n"
+              "            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);\n"
+              "        }\n"
+              "    }\n"
+              "}\n",
+              encoding="utf-8",
+          )
+          print(f"OK: Optimized {main_act} (autoplay unlocked, hardware WebView, pure black bars)")
+          PY
+
+          # 4. Generate launcher icons from public/icon.png if available
           node -e '
             const fs = require("fs");
             const path = require("path");
@@ -235,11 +345,18 @@ jobs:
             })();
           '
 
-          # 4. Update versionCode and versionName in build.gradle
+          # 5. Tune Gradle memory & update versionCode and versionName in build.gradle
           python3 - <<'PY'
           import os
           import pathlib
           import re
+
+          gradle_props = pathlib.Path("android/gradle.properties")
+          if gradle_props.exists():
+              props_text = gradle_props.read_text(encoding="utf-8")
+              if "org.gradle.jvmargs=" not in props_text:
+                  props_text += "\norg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\n"
+              gradle_props.write_text(props_text, encoding="utf-8")
 
           build_num = os.environ["BUILD_NUMBER"]
           app_ver = os.environ["APP_VERSION"]
@@ -359,6 +476,11 @@ jobs:
           - **Package ID:** \`${BUNDLE_ID}\`
           - **Tamanho:** ${APK_SIZE} bytes
           - **SHA-256:** \`${APK_SHA256}\`
+
+          ### Otimizações Android
+          - WebView com aceleração de hardware e \`mediaPlaybackRequiresUserGesture = false\` para reprodução imediata com som.
+          - Fallback automático para stream nativo de áudio + integração nativa com \`MediaSession\` (tela de bloqueio e Bluetooth).
+          - Barras do sistema em preto OLED e permissão para reconhecimento de voz.
 
           ### Instalação
           ${INSTALL_NOTE}

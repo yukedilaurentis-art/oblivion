@@ -274,6 +274,7 @@ jobs:
           set_str "NSMicrophoneUsageDescription" "Este app usa o microfone apenas quando voce toca na busca por voz."
           set_str "NSSpeechRecognitionUsageDescription" "Este app usa o reconhecimento de fala apenas para preencher sua busca por voz."
           set_bool "UIViewControllerBasedStatusBarAppearance" "true"
+          set_str "UIStatusBarStyle" "UIStatusBarStyleLightContent"
           set_bool "ITSAppUsesNonExemptEncryption" "false"
           plutil -lint "$PLIST"
 
@@ -359,7 +360,7 @@ jobs:
               private func configureBackgroundAudioSession() {
                   do {
                       let session = AVAudioSession.sharedInstance()
-                      try session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+                      try session.setCategory(.playback, mode: .default, options: [])
                       try session.setActive(true)
                   } catch {
                       print("Failed to configure AVAudioSession:", error)
@@ -437,6 +438,10 @@ jobs:
                   isAttached = true
                   hostViewController = capVC
                   bridgeWebView = mainWebView
+                  capVC.view.backgroundColor = .black
+                  mainWebView.isOpaque = false
+                  mainWebView.backgroundColor = .black
+                  mainWebView.scrollView.backgroundColor = .black
 
                   mainWebView.configuration.userContentController.removeScriptMessageHandler(forName: "oblivionPlayer")
                   mainWebView.configuration.userContentController.add(self, name: "oblivionPlayer")
@@ -445,12 +450,14 @@ jobs:
                   let config = WKWebViewConfiguration()
                   config.allowsInlineMediaPlayback = true
                   config.allowsPictureInPictureMediaPlayback = true
+                  config.allowsAirPlayForMediaPlayback = true
                   config.mediaTypesRequiringUserActionForPlayback = []
                   config.userContentController.add(self, name: "oblivionPlayerEvent")
 
                   let pwv = WKWebView(frame: CGRect(x: 0, y: 0, width: 272, height: 153), configuration: config)
                   pwv.alpha = 0.002
                   pwv.isUserInteractionEnabled = false
+                  pwv.allowsBackForwardNavigationGestures = false
                   pwv.scrollView.isScrollEnabled = false
                   pwv.scrollView.bounces = false
                   pwv.scrollView.contentInsetAdjustmentBehavior = .never
@@ -514,6 +521,7 @@ jobs:
             var ytPlayer = null;
             var apiReady = false;
             var pendingVideoId = null;
+            var wantPlay = true;
             var timer = null;
 
             function emit(payload) {
@@ -556,6 +564,7 @@ jobs:
 
             window.__oblivionLoad = function(videoId) {
               if (!videoId) return;
+              wantPlay = true;
               if (!apiReady) {
                 pendingVideoId = videoId;
                 return;
@@ -581,12 +590,21 @@ jobs:
                     events: {
                       onReady: function(ev) {
                         emit({ type: 'ready' });
-                        try { ev.target.playVideo(); } catch (e) {}
+                        try {
+                          ev.target.unMute();
+                          ev.target.playVideo();
+                        } catch (e) {}
                         startTimer();
                       },
                       onStateChange: function(ev) {
                         emit({ type: 'state', state: ev.data });
                         if (ev.data === 1) startTimer();
+                        if ((ev.data === -1 || ev.data === 5) && wantPlay) {
+                          try {
+                            ev.target.unMute();
+                            ev.target.playVideo();
+                          } catch (e) {}
+                        }
                         if (ev.data === 0 || ev.data === 2) stopTimer();
                       },
                       onError: function(ev) {
@@ -595,7 +613,8 @@ jobs:
                     }
                   });
                 } else {
-                  ytPlayer.loadVideoById(videoId);
+                  ytPlayer.loadVideoById({ videoId: videoId, startSeconds: 0 });
+                  ytPlayer.unMute();
                   ytPlayer.playVideo();
                   startTimer();
                 }
@@ -605,9 +624,11 @@ jobs:
             };
 
             window.__oblivionPlay = function() {
+              wantPlay = true;
               try { if (ytPlayer) { ytPlayer.playVideo(); startTimer(); } } catch (e) {}
             };
             window.__oblivionPause = function() {
+              wantPlay = false;
               try { if (ytPlayer) { ytPlayer.pauseVideo(); stopTimer(); } } catch (e) {}
             };
             window.__oblivionSeek = function(sec) {
@@ -636,7 +657,7 @@ jobs:
               private func activateAudioSession() {
                   do {
                       let session = AVAudioSession.sharedInstance()
-                      try session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+                      try session.setCategory(.playback, mode: .default, options: [])
                       try session.setActive(true)
                   } catch {
                       print("AVAudioSession activation error:", error)
@@ -908,8 +929,9 @@ jobs:
                           let active = (dict["active"] as? Bool) ?? false
                           updateVideoPresentation(active: active, rectDict: active ? dict : nil)
                       case "updateVideoRect":
-                          if isVideoMode {
-                              updateVideoPresentation(active: true, rectDict: dict)
+                          let active = (dict["active"] as? Bool) ?? true
+                          if isVideoMode || active {
+                              updateVideoPresentation(active: active, rectDict: active ? dict : nil)
                           }
                       default:
                           break

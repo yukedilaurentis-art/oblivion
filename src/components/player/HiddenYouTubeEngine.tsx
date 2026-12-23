@@ -123,15 +123,18 @@ export const HiddenYouTubeEngine: React.FC = () => {
 
   const isNative = isCapacitorNative();
   const isIosNative = isNative && isIosDevice();
+  const isAndroidNative = isNative && !isIosNative;
   const [hasIosBridge, setHasIosBridge] = useState<boolean>(() => Boolean(getIosNativePlayerHandler()));
   const [iosBridgeTimedOut, setIosBridgeTimedOut] = useState<boolean>(false);
 
   // Android / older iOS fallback: direct <audio> stream, then iframe
   const [nativeUseIframeFallbackForId, setNativeUseIframeFallbackForId] = useState<string | null>(null);
+  const [androidAudioFallbackForId, setAndroidAudioFallbackForId] = useState<string | null>(null);
   const waitingForIosBridge = isIosNative && !hasIosBridge && !iosBridgeTimedOut;
 
   const ytMountRef = useRef<HTMLDivElement | null>(null);
   const ytReadyRef = useRef<boolean>(false);
+  const ytPlayerObjRef = useRef<any>(null);
   const playerRef = useRef<any>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -155,6 +158,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const lastBackgroundTransitionAtRef = useRef<number>(0);
   const audioBridgeRef = useRef<any>(null);
   const nativeFallbackRef = useRef<string | null>(nativeUseIframeFallbackForId);
+  const androidAudioFallbackRef = useRef<string | null>(androidAudioFallbackForId);
   const callbacksRef = useRef<{
     applyDesiredVolume: (target: any) => void;
     clearKickTimers: () => void;
@@ -180,6 +184,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
   playbackRateRef.current = playbackRate;
   currentTrackIdRef.current = currentTrack?.id || null;
   nativeFallbackRef.current = nativeUseIframeFallbackForId;
+  androidAudioFallbackRef.current = androidAudioFallbackForId;
 
   const clearKickTimers = useCallback(() => {
     kickTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -516,6 +521,10 @@ export const HiddenYouTubeEngine: React.FC = () => {
         if (loadTokenRef.current !== token || getIosNativePlayerHandler()) return;
 
         if (!stream?.url) {
+          if (isAndroidNative) {
+            handleFatalTrackError('android-audio-stream-missing', 'No stream URL');
+            return;
+          }
           console.warn('No direct native audio stream for track; trying iframe fallback:', videoId);
           audio.removeAttribute('src');
           audio.load();
@@ -536,12 +545,16 @@ export const HiddenYouTubeEngine: React.FC = () => {
         }
       } catch (err) {
         if (loadTokenRef.current !== token) return;
+        if (isAndroidNative) {
+          handleFatalTrackError('android-audio-stream-error', err);
+          return;
+        }
         console.warn('Error loading native audio stream; trying iframe fallback:', err);
         nativeFallbackRef.current = videoId;
         setNativeUseIframeFallbackForId(videoId);
       }
     },
-    [hasIosBridge, setYtPlayerInstance]
+    [hasIosBridge, isAndroidNative, setYtPlayerInstance, handleFatalTrackError]
   );
 
   useEffect(() => {
@@ -602,14 +615,19 @@ export const HiddenYouTubeEngine: React.FC = () => {
     };
 
     audioBridgeRef.current = bridge;
-    if (nativeFallbackRef.current !== currentTrackIdRef.current) {
+    if (
+      (isAndroidNative && androidAudioFallbackRef.current === currentTrackIdRef.current) ||
+      (!isAndroidNative && nativeFallbackRef.current !== currentTrackIdRef.current)
+    ) {
       playerRef.current = bridge;
       setYtPlayerInstance(bridge);
     }
 
     const onTimeUpdate = () => {
       const el = audioRef.current;
-      if (!el || nativeFallbackRef.current === currentTrackIdRef.current) return;
+      if (!el) return;
+      if (isAndroidNative && androidAudioFallbackRef.current !== currentTrackIdRef.current) return;
+      if (!isAndroidNative && nativeFallbackRef.current === currentTrackIdRef.current) return;
       const dur = el.duration && isFinite(el.duration) ? el.duration : 0;
       updateCurrentTimeFromPlayer(el.currentTime || 0, dur);
     };
@@ -617,13 +635,18 @@ export const HiddenYouTubeEngine: React.FC = () => {
       consecutiveErrorsRef.current = 0;
     };
     const onEnded = () => {
-      if (nativeFallbackRef.current === currentTrackIdRef.current) return;
+      if (isAndroidNative && androidAudioFallbackRef.current !== currentTrackIdRef.current) return;
+      if (!isAndroidNative && nativeFallbackRef.current === currentTrackIdRef.current) return;
       consecutiveErrorsRef.current = 0;
       handlePlaybackEnded();
     };
     const onError = () => {
       const trackId = currentTrackIdRef.current;
       if (!trackId || !audio.src) return;
+      if (isAndroidNative) {
+        handleFatalTrackError('android-native-audio', audio.error);
+        return;
+      }
       if (nativeFallbackRef.current !== trackId) {
         nativeFallbackRef.current = trackId;
         setNativeUseIframeFallbackForId(trackId);
@@ -645,6 +668,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
     };
   }, [
     isNative,
+    isAndroidNative,
     hasIosBridge,
     waitingForIosBridge,
     loadNativeAudioForTrack,
@@ -667,13 +691,13 @@ export const HiddenYouTubeEngine: React.FC = () => {
   };
 
   // ------------------------------------------------------------------
-  // 3. Single Persistent Web YouTube IFrame API Instance (NEVER unmounted or recreated!)
+  // 3. Single Persistent Web & Android YouTube IFrame API Instance
   // ------------------------------------------------------------------
-  const shouldMountWebIframe = !hasIosBridge && !waitingForIosBridge && !isNative;
+  const shouldMountWebIframe = !hasIosBridge && !waitingForIosBridge && (!isNative || isAndroidNative);
   const shouldMountNativeFallbackIframe =
     !hasIosBridge &&
     !waitingForIosBridge &&
-    isNative &&
+    isIosNative &&
     Boolean(currentTrack?.id) &&
     nativeUseIframeFallbackForId === currentTrack?.id;
   const activeWebIframeMount = shouldMountWebIframe || shouldMountNativeFallbackIframe;
@@ -698,7 +722,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
         const player = new YT.Player(targetDiv, {
           width: '100%',
           height: '100%',
-          host: isNative ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com',
+          host: isIosNative ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com',
           playerVars: {
             autoplay: 1,
             controls: 1,
@@ -718,6 +742,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
               if (cancelled) return;
               const target = event.target;
               ytReadyRef.current = true;
+              ytPlayerObjRef.current = target;
               playerRef.current = target;
               callbacksRef.current.setYtPlayerInstance(target);
 
@@ -807,10 +832,24 @@ export const HiddenYouTubeEngine: React.FC = () => {
             onError: (err: any) => {
               if (cancelled) return;
               callbacksRef.current.clearKickTimers();
+              const activeId = currentTrackIdRef.current;
+              if (isAndroidNative && activeId && androidAudioFallbackRef.current !== activeId) {
+                console.warn(`Android iframe error (${err?.data}); switching seamlessly to native audio stream:`, activeId);
+                androidAudioFallbackRef.current = activeId;
+                setAndroidAudioFallbackForId(activeId);
+                try {
+                  playerRef.current?.stopVideo?.();
+                } catch {
+                  // ignore
+                }
+                void loadNativeAudioForTrack(activeId);
+                return;
+              }
               callbacksRef.current.handleFatalTrackError(`youtube-iframe:${err?.data}`, err);
             },
           },
         });
+        ytPlayerObjRef.current = player;
         playerRef.current = player;
       })
       .catch((err) => {
@@ -820,6 +859,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
     return () => {
       cancelled = true;
       ytReadyRef.current = false;
+      ytPlayerObjRef.current = null;
       callbacksRef.current.clearKickTimers();
       try {
         playerRef.current?.destroy?.();
@@ -828,7 +868,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
       }
       if (hostEl) hostEl.innerHTML = '';
     };
-  }, [activeWebIframeMount, isNative]);
+  }, [activeWebIframeMount, isIosNative, isAndroidNative, loadNativeAudioForTrack]);
 
   // ------------------------------------------------------------------
   // 4. Synchronous User-Gesture Handler (runs inside tap on ANY video card!)
@@ -853,7 +893,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
         return true;
       }
 
-      if (isNative && nativeFallbackRef.current !== videoId) {
+      if (isIosNative && nativeFallbackRef.current !== videoId) {
         if (isSameTrack && audioRef.current?.src) {
           audioRef.current.play().catch(() => {});
           return true;
@@ -862,8 +902,28 @@ export const HiddenYouTubeEngine: React.FC = () => {
         return true;
       }
 
-      const target = playerRef.current;
+      if (isAndroidNative) {
+        if (!isSameTrack || androidAudioFallbackRef.current !== videoId) {
+          androidAudioFallbackRef.current = null;
+          setAndroidAudioFallbackForId(null);
+          if (audioRef.current) {
+            audioRef.current.pause();
+            audioRef.current.removeAttribute('src');
+            audioRef.current.load();
+          }
+          if (ytPlayerObjRef.current) {
+            playerRef.current = ytPlayerObjRef.current;
+            setYtPlayerInstance(ytPlayerObjRef.current);
+          }
+        } else if (audioRef.current?.src) {
+          audioRef.current.play().catch(() => {});
+          return true;
+        }
+      }
+
+      const target = ytPlayerObjRef.current || playerRef.current;
       if (ytReadyRef.current && target && typeof target.loadVideoById === 'function') {
+        playerRef.current = target;
         applyDesiredVolume(target);
         if (isSameTrack) {
           try {
@@ -901,11 +961,13 @@ export const HiddenYouTubeEngine: React.FC = () => {
   }, [
     applyDesiredVolume,
     hasIosBridge,
-    isNative,
+    isIosNative,
+    isAndroidNative,
     loadNativeAudioForTrack,
     playGestureHandlerRef,
     scheduleAutoplayKick,
     setIsAutoplayMuted,
+    setYtPlayerInstance,
     unlockAudioInGesture,
   ]);
 
@@ -1005,12 +1067,26 @@ export const HiddenYouTubeEngine: React.FC = () => {
 
     if (waitingForIosBridge) return;
 
-    if (isNative) {
+    if (isIosNative) {
       void loadNativeAudioForTrack(currentTrack.id);
       return;
     }
 
-    const target = playerRef.current;
+    if (isAndroidNative && androidAudioFallbackRef.current !== currentTrack.id) {
+      androidAudioFallbackRef.current = null;
+      setAndroidAudioFallbackForId(null);
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.removeAttribute('src');
+        audioRef.current.load();
+      }
+      if (ytPlayerObjRef.current) {
+        playerRef.current = ytPlayerObjRef.current;
+        setYtPlayerInstance(ytPlayerObjRef.current);
+      }
+    }
+
+    const target = ytPlayerObjRef.current || playerRef.current;
     if (!ytReadyRef.current || !target) {
       pendingTrackToLoadRef.current = { videoId: currentTrack.id, autoplay: isPlayingRef.current };
       return;
@@ -1032,13 +1108,15 @@ export const HiddenYouTubeEngine: React.FC = () => {
     }
   }, [
     currentTrack?.id,
-    isNative,
+    isIosNative,
+    isAndroidNative,
     hasIosBridge,
     waitingForIosBridge,
     applyDesiredVolume,
     clearKickTimers,
     loadNativeAudioForTrack,
     scheduleAutoplayKick,
+    setYtPlayerInstance,
   ]);
 
   // Sync play/pause
@@ -1048,7 +1126,12 @@ export const HiddenYouTubeEngine: React.FC = () => {
       return;
     }
     if (waitingForIosBridge) return;
-    if (isNative && audioRef.current && nativeUseIframeFallbackForId !== currentTrack?.id) {
+    if (
+      isNative &&
+      audioRef.current &&
+      ((isAndroidNative && androidAudioFallbackForId === currentTrack?.id) ||
+        (!isAndroidNative && nativeUseIframeFallbackForId !== currentTrack?.id))
+    ) {
       if (isPlaying && audioRef.current.src) {
         audioRef.current.play().catch(() => {});
       } else {
@@ -1056,15 +1139,16 @@ export const HiddenYouTubeEngine: React.FC = () => {
       }
       return;
     }
-    if (!ytReadyRef.current || !playerRef.current) return;
+    const target = ytPlayerObjRef.current || playerRef.current;
+    if (!ytReadyRef.current || !target) return;
     try {
       if (isPlaying) {
         if (!currentTrackIdRef.current) return;
-        applyDesiredVolume(playerRef.current);
-        playerRef.current.playVideo?.();
+        applyDesiredVolume(target);
+        target.playVideo?.();
       } else {
         clearKickTimers();
-        playerRef.current.pauseVideo?.();
+        target.pauseVideo?.();
       }
     } catch {
       // loading
@@ -1072,23 +1156,77 @@ export const HiddenYouTubeEngine: React.FC = () => {
   }, [
     isPlaying,
     isNative,
+    isAndroidNative,
     hasIosBridge,
     waitingForIosBridge,
     nativeUseIframeFallbackForId,
+    androidAudioFallbackForId,
     currentTrack?.id,
     applyDesiredVolume,
     clearKickTimers,
   ]);
 
-  // Progress timer for Web iframe
+  // Android native MediaSession integration (lock screen, Bluetooth, notification controls)
+  useEffect(() => {
+    if (!isAndroidNative || typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (!currentTrack) {
+      ms.metadata = null;
+      ms.playbackState = 'none';
+      return;
+    }
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        const art = currentTrack.highResThumbnail || currentTrack.thumbnail;
+        ms.metadata = new MediaMetadata({
+          title: currentTrack.title,
+          artist: currentTrack.artist || 'Oblivion',
+          album: 'Oblivion',
+          artwork: art ? [{ src: art, sizes: '512x512', type: 'image/jpeg' }] : [],
+        });
+      }
+      ms.playbackState = isPlaying ? 'playing' : 'paused';
+      ms.setActionHandler('play', () => {
+        if (!isPlayingRef.current) togglePlayPause();
+      });
+      ms.setActionHandler('pause', () => {
+        if (isPlayingRef.current) togglePlayPause();
+      });
+      ms.setActionHandler('nexttrack', () => nextTrack());
+      ms.setActionHandler('previoustrack', () => previousTrack());
+      ms.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number' && isFinite(details.seekTime)) {
+          seek(details.seekTime);
+        }
+      });
+    } catch {
+      // ignore MediaSession errors
+    }
+  }, [
+    isAndroidNative,
+    currentTrack?.id,
+    currentTrack?.title,
+    currentTrack?.artist,
+    currentTrack?.thumbnail,
+    currentTrack?.highResThumbnail,
+    isPlaying,
+    togglePlayPause,
+    nextTrack,
+    previousTrack,
+    seek,
+  ]);
+
+  // Progress timer for Web & Android iframe
   useEffect(() => {
     if (hasIosBridge) return;
     if (isPlaying) {
       timerRef.current = setInterval(() => {
-        if (playerRef.current && typeof playerRef.current.getCurrentTime === 'function') {
+        if (isAndroidNative && androidAudioFallbackRef.current === currentTrackIdRef.current) return;
+        const target = ytPlayerObjRef.current || playerRef.current;
+        if (target && typeof target.getCurrentTime === 'function') {
           try {
-            const time = playerRef.current.getCurrentTime() || 0;
-            const dur = playerRef.current.getDuration() || 0;
+            const time = target.getCurrentTime() || 0;
+            const dur = target.getDuration() || 0;
             updateCurrentTimeFromPlayer(time, dur);
           } catch {
             // ignore
@@ -1102,10 +1240,14 @@ export const HiddenYouTubeEngine: React.FC = () => {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [isPlaying, hasIosBridge, updateCurrentTimeFromPlayer]);
+  }, [isPlaying, hasIosBridge, isAndroidNative, updateCurrentTimeFromPlayer]);
 
   const isWebVideoVisible = Boolean(
-    currentTrack && videoSlotRect?.visible && !hasIosBridge && !waitingForIosBridge
+    currentTrack &&
+      videoSlotRect?.visible &&
+      !hasIosBridge &&
+      !waitingForIosBridge &&
+      !(isAndroidNative && androidAudioFallbackForId === currentTrack.id)
   );
 
   return (
