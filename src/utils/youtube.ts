@@ -1,5 +1,5 @@
 import { CapacitorHttp } from '@capacitor/core';
-import { Track } from '../types/player';
+import { Track, SearchFilterType, SearchSortOption } from '../types/player';
 import { CURATED_TRACKS } from '../data/curatedTracks';
 import { isCapacitorNative } from './native';
 
@@ -124,12 +124,24 @@ function extractTracksFromYouTubeJson(data: any, limit: number): Track[] {
       getRunsOrSimpleText(vr.shortBylineText) ||
       'Canal do YouTube';
 
+    const hasLiveBadge =
+      Array.isArray(vr.badges) &&
+      vr.badges.some((b: any) => {
+        const m = b?.metadataBadgeRenderer;
+        const label = String(m?.label || '').toLowerCase();
+        return m?.style === 'BADGE_STYLE_TYPE_LIVE_NOW' || label === 'ao vivo' || label === 'live';
+      });
+    const hasLiveOverlay =
+      Array.isArray(vr.thumbnailOverlays) &&
+      vr.thumbnailOverlays.some((o: any) => o?.thumbnailOverlayTimeStatusRenderer?.style === 'LIVE');
+    const isLive = hasLiveBadge || hasLiveOverlay;
+
     const durText =
       getRunsOrSimpleText(vr.lengthText) ||
       vr.thumbnailOverlays?.find((o: any) => o?.thumbnailOverlayTimeStatusRenderer)?.thumbnailOverlayTimeStatusRenderer
         ?.text?.simpleText ||
       '';
-    const duration = parseDurationToSeconds(durText) || 210;
+    const duration = isLive ? 0 : parseDurationToSeconds(durText) || 210;
 
     const viewText = getRunsOrSimpleText(vr.viewCountText) || getRunsOrSimpleText(vr.shortViewCountText);
     const playsCount = parseViewCount(viewText) || 50000;
@@ -138,6 +150,7 @@ function extractTracksFromYouTubeJson(data: any, limit: number): Track[] {
     const thumbUrl =
       (Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url : '') ||
       getYouTubeThumbnail(videoId, 'hq');
+    const publishedAgo = getRunsOrSimpleText(vr.publishedTimeText).trim();
 
     seen.add(videoId);
     results.push({
@@ -145,12 +158,16 @@ function extractTracksFromYouTubeJson(data: any, limit: number): Track[] {
       title,
       artist,
       duration,
-      durationFormatted: durText && durText.includes(':') ? durText.trim() : formatTime(duration),
+      durationFormatted: isLive ? 'AO VIVO' : durText && durText.includes(':') ? durText.trim() : formatTime(duration),
       thumbnail: thumbUrl.startsWith('//') ? `https:${thumbUrl}` : thumbUrl,
       highResThumbnail: getYouTubeThumbnail(videoId, 'maxres'),
       category: 'Pesquisa Online',
       tags: ['YouTube', artist],
       playsCount,
+      ago: publishedAgo,
+      publishedAgo,
+      itemType: 'video',
+      ...(isLive ? { isLive: true } : {}),
     });
   };
 
@@ -298,13 +315,336 @@ export function getYouTubeThumbnail(videoId: string, quality: 'default' | 'hq' |
   return `https://img.youtube.com/vi/${videoId}/default.jpg`;
 }
 
+export interface PaginatedSearchOptions {
+  type?: SearchFilterType;
+  year?: string;
+  sort?: SearchSortOption;
+  continuation?: string | null;
+  excludeIds?: string[];
+  timeoutMs?: number;
+}
+
+export interface PaginatedSearchResult {
+  items: Track[];
+  hasMore: boolean;
+  nextToken: string | null;
+  error?: boolean;
+}
+
+function encodeBase64Bytes(bytes: number[]): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function buildNativeYouTubeSp(type: SearchFilterType, sort: SearchSortOption, thisYearOnly: boolean): string {
+  const sub: number[] = [];
+  if (thisYearOnly && type === 'video') sub.push(0x08, 0x05);
+  sub.push(0x10, type === 'channel' ? 0x02 : type === 'playlist' ? 0x03 : 0x01);
+  const bytes: number[] = [];
+  if (sort === 'newest' && type === 'video') bytes.push(0x08, 0x02);
+  bytes.push(0x12, sub.length, ...sub);
+  return encodeBase64Bytes(bytes);
+}
+
+function extractNativeContinuation(data: any): string | null {
+  let token: string | null = null;
+  const walk = (node: any, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 14 || token) return;
+    if (Array.isArray(node)) {
+      for (const el of node) {
+        if (token) break;
+        walk(el, depth + 1);
+      }
+      return;
+    }
+    const t = node.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+    if (typeof t === 'string' && t.length > 10) {
+      token = t;
+      return;
+    }
+    for (const k of Object.keys(node)) {
+      if (token) break;
+      walk(node[k], depth + 1);
+    }
+  };
+  walk(data, 0);
+  return token;
+}
+
+function extractNativeTypedItems(data: any, type: SearchFilterType): Track[] {
+  if (type === 'video') return extractTracksFromYouTubeJson(data, 40);
+  const out: Track[] = [];
+  const seen = new Set<string>();
+  const walk = (node: any, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 14 || out.length >= 40) return;
+    if (Array.isArray(node)) {
+      for (const el of node) walk(el, depth + 1);
+      return;
+    }
+    if (type === 'playlist' && node.playlistRenderer?.playlistId) {
+      const pr = node.playlistRenderer;
+      const pid = pr.playlistId;
+      const title = getRunsOrSimpleText(pr.title).trim();
+      if (title && !seen.has(`pl:${pid}`)) {
+        seen.add(`pl:${pid}`);
+        const firstVideoId = pr.navigationEndpoint?.watchEndpoint?.videoId || '';
+        const thumbs = pr.thumbnails?.[0]?.thumbnails || pr.thumbnail?.thumbnails || [];
+        const rawThumb = (Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url : '') || '';
+        const thumb = rawThumb.startsWith('//')
+          ? `https:${rawThumb}`
+          : rawThumb || (firstVideoId ? getYouTubeThumbnail(firstVideoId, 'hq') : '');
+        const videoCount =
+          getRunsOrSimpleText(pr.videoCountShortText).trim() ||
+          getRunsOrSimpleText(pr.videoCountText).trim() ||
+          'Playlist';
+        out.push({
+          id: firstVideoId || `pl:${pid}`,
+          title,
+          artist: getRunsOrSimpleText(pr.shortBylineText).trim() || 'Canal do YouTube',
+          duration: 0,
+          durationFormatted: videoCount,
+          thumbnail: thumb,
+          highResThumbnail: thumb,
+          category: 'Playlist',
+          tags: ['YouTube', 'Playlist'],
+          itemType: 'playlist',
+          playlistId: pid,
+          videoCount,
+        });
+      }
+      return;
+    }
+    if (type === 'channel' && node.channelRenderer?.channelId) {
+      const cr = node.channelRenderer;
+      const cid = cr.channelId;
+      const name = getRunsOrSimpleText(cr.title).trim();
+      if (name && !seen.has(`ch:${cid}`)) {
+        seen.add(`ch:${cid}`);
+        const thumbs = cr.thumbnail?.thumbnails || [];
+        const rawThumb = (Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url : '') || '';
+        const thumb = rawThumb.startsWith('//') ? `https:${rawThumb}` : rawThumb;
+        const subText = getRunsOrSimpleText(cr.subscriberCountText).trim() || getRunsOrSimpleText(cr.videoCountText).trim();
+        out.push({
+          id: `ch:${cid}`,
+          title: name,
+          artist: name,
+          duration: 0,
+          durationFormatted: 'Canal',
+          thumbnail: thumb,
+          highResThumbnail: thumb,
+          category: 'Canal',
+          tags: ['YouTube', 'Canal'],
+          itemType: 'channel',
+          channelId: cid,
+          subscriberCount: subText,
+        });
+      }
+      return;
+    }
+    for (const k of Object.keys(node)) walk(node[k], depth + 1);
+  };
+  walk(data, 0);
+  return out;
+}
+
+/**
+ * Real paginated & filtered YouTube search (supports continuation tokens, type, year, and sort).
+ */
+export async function searchYouTubePaginated(
+  query: string,
+  options: PaginatedSearchOptions = {}
+): Promise<PaginatedSearchResult> {
+  const q = query.trim();
+  const type: SearchFilterType = options.type || 'video';
+  const year = options.year && /^\d{4}$/.test(options.year) ? options.year : '';
+  const sort: SearchSortOption = options.sort || 'relevance';
+  const continuation = options.continuation || '';
+  const excludeSet = new Set(options.excludeIds || []);
+  const timeoutMs = options.timeoutMs ?? 9000;
+
+  if (!q && !continuation) {
+    return { items: [], hasMore: false, nextToken: null };
+  }
+
+  // Direct video URL or 11-char ID shortcut on initial unfiltered video search
+  if (!continuation && type === 'video' && !year) {
+    const directId = extractYouTubeId(q);
+    if (directId) {
+      const directTrack = await fetchVideoDetailsById(directId);
+      if (directTrack) {
+        return { items: [directTrack], hasMore: false, nextToken: null };
+      }
+    }
+  }
+
+  if (isCapacitorNative()) {
+    try {
+      const currentYear = new Date().getFullYear();
+      const parsedYear = year ? parseInt(year, 10) : null;
+      let effectiveQuery = q;
+      if (parsedYear && type === 'video' && !continuation) {
+        effectiveQuery =
+          parsedYear === currentYear
+            ? `${q} after:${parsedYear}-01-01`
+            : `${q} after:${parsedYear}-01-01 before:${parsedYear}-12-31`;
+      } else if (parsedYear && type !== 'video' && !continuation) {
+        effectiveQuery = `${q} ${parsedYear}`;
+      }
+
+      const dataPayload: Record<string, any> = {
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20250101.00.00',
+            hl: 'pt',
+            gl: 'BR',
+          },
+        },
+      };
+      if (continuation) {
+        dataPayload.continuation = continuation;
+      } else {
+        dataPayload.query = effectiveQuery;
+        dataPayload.params = buildNativeYouTubeSp(type, sort, parsedYear === currentYear);
+      }
+
+      const response = await CapacitorHttp.request({
+        url: 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': YOUTUBE_USER_AGENT,
+          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+        },
+        data: dataPayload,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
+      });
+
+      if (response.status >= 200 && response.status < 300 && response.data) {
+        const parsed = typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
+        const rawItems = extractNativeTypedItems(parsed, type);
+        const nextToken = extractNativeContinuation(parsed);
+        const items = rawItems.filter((it) => it.id && !excludeSet.has(it.id));
+        return { items, hasMore: Boolean(nextToken), nextToken };
+      }
+      return { items: [], hasMore: Boolean(continuation), nextToken: continuation || null, error: true };
+    } catch {
+      return { items: [], hasMore: Boolean(continuation), nextToken: continuation || null, error: true };
+    }
+  }
+
+  // Web backend endpoint
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (type !== 'video') params.set('type', type);
+    if (year) params.set('year', year);
+    if (sort !== 'relevance') params.set('sort', sort);
+    if (continuation) params.set('continuation', continuation);
+    if (excludeSet.size > 0) {
+      params.set('excludeIds', Array.from(excludeSet).slice(-250).join(','));
+    }
+
+    const res = await fetch(`/api/search?${params.toString()}`, { signal: controller.signal });
+    clearTimeout(timeoutId);
+
+    if (!res.ok) {
+      return { items: [], hasMore: Boolean(continuation), nextToken: continuation || null, error: true };
+    }
+    const data = await res.json();
+    const rawVideos: Track[] = Array.isArray(data?.videos) ? data.videos : [];
+    const items = rawVideos.filter((it) => it?.id && !excludeSet.has(it.id));
+    const nextToken = typeof data?.nextToken === 'string' && data.nextToken ? data.nextToken : null;
+    const hasMore = Boolean(data?.hasMore && nextToken);
+    return { items, hasMore, nextToken };
+  } catch {
+    return { items: [], hasMore: Boolean(continuation), nextToken: continuation || null, error: true };
+  }
+}
+
+/**
+ * Fetch real videos inside a YouTube playlist (used when tapping a playlist search result).
+ */
+export async function fetchYouTubePlaylistTracks(playlistId: string): Promise<Track[]> {
+  if (!playlistId) return [];
+  try {
+    if (isCapacitorNative()) {
+      const response = await CapacitorHttp.request({
+        url: 'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': YOUTUBE_USER_AGENT,
+          'Accept-Language': 'pt-BR,pt;q=0.9',
+        },
+        data: {
+          context: { client: { clientName: 'WEB', clientVersion: '2.20250101.00.00', hl: 'pt', gl: 'BR' } },
+          browseId: playlistId.startsWith('VL') ? playlistId : `VL${playlistId}`,
+        },
+        connectTimeout: 8000,
+        readTimeout: 8000,
+      });
+      if (response.status >= 200 && response.status < 300 && response.data) {
+        const parsed = typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
+        const tracks: Track[] = [];
+        const seen = new Set<string>();
+        const walk = (node: any, depth: number) => {
+          if (!node || typeof node !== 'object' || depth > 18 || tracks.length >= 40) return;
+          if (Array.isArray(node)) {
+            for (const el of node) walk(el, depth + 1);
+            return;
+          }
+          const vr = node.playlistVideoRenderer;
+          if (vr?.videoId && !seen.has(vr.videoId)) {
+            const title = getRunsOrSimpleText(vr.title).trim();
+            const artist = getRunsOrSimpleText(vr.shortBylineText).trim() || 'Canal';
+            const durText = getRunsOrSimpleText(vr.lengthText).trim();
+            const dur = parseDurationToSeconds(durText) || 210;
+            if (title) {
+              seen.add(vr.videoId);
+              tracks.push({
+                id: vr.videoId,
+                title,
+                artist,
+                duration: dur,
+                durationFormatted: durText || formatTime(dur),
+                thumbnail: getYouTubeThumbnail(vr.videoId, 'hq'),
+                highResThumbnail: getYouTubeThumbnail(vr.videoId, 'maxres'),
+                category: 'Playlist',
+                tags: ['YouTube', artist],
+                itemType: 'video',
+              });
+            }
+            return;
+          }
+          for (const k of Object.keys(node)) walk(node[k], depth + 1);
+        };
+        walk(parsed, 0);
+        return tracks;
+      }
+      return [];
+    }
+
+    const res = await fetch(`/api/playlist?list=${encodeURIComponent(playlistId)}`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.videos) ? data.videos : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Online YouTube Search & Details Helper
  */
 export async function searchYouTubeOnline(
   query: string,
   limit: number = 30,
-  options?: { fast?: boolean; timeoutMs?: number }
+  options?: { fast?: boolean; timeoutMs?: number; topic?: string }
 ): Promise<Track[]> {
   const q = query.trim();
   if (!q) return [];
@@ -348,7 +688,8 @@ export async function searchYouTubeOnline(
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), options?.timeoutMs ?? 5000);
-      const apiRes = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal });
+      const topicParam = options?.topic ? `&topic=${encodeURIComponent(options.topic)}` : '';
+      const apiRes = await fetch(`/api/search?q=${encodeURIComponent(q)}${topicParam}`, { signal: controller.signal });
       clearTimeout(timeoutId);
 
       if (apiRes.ok) {
@@ -846,15 +1187,16 @@ async function resolveNativeChannelId(channelName: string): Promise<string | nul
  * Fetches the chronological latest upload from any YouTube channel by name.
  * Uses fresh non-cached lookups on both Web and Native iOS/Android.
  */
-export async function fetchLatestChannelVideo(channelName: string): Promise<Track | null> {
+export async function fetchLatestChannelVideo(channelName: string, topic = ''): Promise<Track | null> {
   const cleanName = (channelName || 'David Herick').trim();
 
   if (!isCapacitorNative()) {
     try {
       const controller = new AbortController();
       const tid = setTimeout(() => controller.abort(), 6000);
+      const topicParam = topic ? `&topic=${encodeURIComponent(topic)}` : '';
       const res = await fetch(
-        `/api/channel-latest?name=${encodeURIComponent(cleanName)}&_t=${Date.now()}`,
+        `/api/channel-latest?channel=${encodeURIComponent(cleanName)}${topicParam}&_t=${Date.now()}`,
         {
           cache: 'no-store',
           signal: controller.signal,

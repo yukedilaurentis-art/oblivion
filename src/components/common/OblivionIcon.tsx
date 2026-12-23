@@ -20,6 +20,8 @@ export const OblivionIcon: React.FC<OblivionIconProps> = ({ size = 26, className
         src={isLight ? BLACK_ICON_DATA : WHITE_ICON_DATA}
         alt="Oblivion"
         draggable={false}
+        decoding="sync"
+        loading="eager"
         className="w-full h-full object-contain block select-none pointer-events-none"
       />
     </div>

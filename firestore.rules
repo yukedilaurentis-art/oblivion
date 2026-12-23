@@ -1,0 +1,299 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUsernameId(username) {
+      return username is string && username.size() >= 3 && username.size() <= 24 && username.matches('^[a-z0-9_]+$');
+    }
+
+    function isValidImagePos(pos) {
+      return pos is map
+        && pos.keys().hasAll(['x', 'y', 'zoom'])
+        && pos.keys().hasOnly(['x', 'y', 'zoom'])
+        && pos.x is number && pos.x >= 0 && pos.x <= 100
+        && pos.y is number && pos.y >= 0 && pos.y <= 100
+        && pos.zoom is number && pos.zoom >= 1 && pos.zoom <= 3;
+    }
+
+    function isValidImageUrl(val, maxLen) {
+      return val is string
+        && val.size() <= maxLen
+        && (
+          val == ''
+          || val.matches('^data:image/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$')
+          || val.matches('^https://.*$')
+        );
+    }
+
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'username', 'bio', 'photoURL', 'bannerURL',
+          'avatarPosition', 'bannerPosition', 'memberSince', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'username', 'bio', 'photoURL', 'bannerURL',
+          'avatarPosition', 'bannerPosition', 'memberSince', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 40
+        && data.username is string && data.username.size() <= 24
+        && (data.username == '' || isValidUsernameId(data.username))
+        && data.bio is string && data.bio.size() <= 240
+        && isValidImageUrl(data.photoURL, 350000)
+        && isValidImageUrl(data.bannerURL, 450000)
+        && isValidImagePos(data.avatarPosition)
+        && isValidImagePos(data.bannerPosition)
+        && data.memberSince is number && data.memberSince >= 2020 && data.memberSince <= 2100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUsernameClaim(data) {
+      return data.keys().hasAll(['uid', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'createdAt'])
+        && data.uid is string && data.uid == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSavedTrack(data, uid, trackId) {
+      return data.keys().hasAll(['ownerUid', 'id', 'title', 'artist', 'duration', 'durationFormatted', 'thumbnail', 'category'])
+        && data.keys().hasOnly(['ownerUid', 'id', 'title', 'artist', 'duration', 'durationFormatted', 'thumbnail', 'category', 'addedAt', 'playedAt'])
+        && data.ownerUid is string && data.ownerUid == uid && data.ownerUid == request.auth.uid
+        && data.id is string && data.id == trackId && data.id.size() >= 1 && data.id.size() <= 64
+        && data.title is string && data.title.size() <= 300
+        && data.artist is string && data.artist.size() <= 160
+        && data.duration is number && data.duration >= 0 && data.duration <= 864000
+        && data.durationFormatted is string && data.durationFormatted.size() <= 24
+        && data.thumbnail is string && data.thumbnail.size() <= 600
+        && (data.thumbnail == '' || data.thumbnail.matches('^https://.*$'))
+        && data.category is string && data.category.size() <= 80
+        && (!('addedAt' in data) || (data.addedAt is number && data.addedAt >= 0))
+        && (!('playedAt' in data) || (data.playedAt is number && data.playedAt >= 0));
+    }
+
+    function isValidPlaylist(data, uid, playlistId) {
+      return data.keys().hasAll(['ownerUid', 'id', 'title', 'description', 'coverGradient', 'tracks', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'id', 'title', 'description', 'coverGradient', 'coverImage', 'tracks', 'createdAt', 'updatedAt'])
+        && data.ownerUid is string && data.ownerUid == uid && data.ownerUid == request.auth.uid
+        && data.id is string && data.id == playlistId && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.description is string && data.description.size() <= 240
+        && data.coverGradient is string && data.coverGradient.size() <= 120
+        && (!('coverImage' in data) || isValidImageUrl(data.coverImage, 350000))
+        && data.tracks is list && data.tracks.size() <= 200
+        && (data.tracks.size() == 0 || (data.tracks[0] is map && data.tracks[data.tracks.size() - 1] is map))
+        && data.createdAt is number && data.createdAt >= 0
+        && data.updatedAt is number && data.updatedAt >= 0;
+    }
+
+    function isValidUserPrefs(data, uid) {
+      return data.keys().hasAll(['ownerUid', 'mode', 'accentColorId', 'contentTopic', 'autoPlayNext', 'strictFilter', 'defaultMode', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerUid', 'mode', 'accentColorId', 'contentTopic', 'autoPlayNext',
+          'strictFilter', 'defaultMode', 'animationSpeed', 'audioQuality',
+          'hapticFeedback', 'visualizerEnabled', 'followedChannels', 'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == uid && data.ownerUid == request.auth.uid
+        && data.mode in ['amoled', 'dark', 'light']
+        && data.accentColorId is string && data.accentColorId.size() <= 32
+        && data.contentTopic is string && data.contentTopic.size() <= 80
+        && data.autoPlayNext is bool
+        && data.strictFilter is bool
+        && data.defaultMode in ['audio', 'video']
+        && (!('animationSpeed' in data) || data.animationSpeed in ['normal', 'snappy', 'reduced'])
+        && (!('audioQuality' in data) || data.audioQuality in ['high', 'standard', 'saver'])
+        && (!('hapticFeedback' in data) || data.hapticFeedback is bool)
+        && (!('visualizerEnabled' in data) || data.visualizerEnabled is bool)
+        && (!('followedChannels' in data) || (data.followedChannels is list && data.followedChannels.size() <= 200))
+        && data.updatedAt is timestamp;
+    }
+
+    function hasAtomicUsernameLink(uid, uname) {
+      return uname == ''
+        || (
+          existsAfter(/databases/$(database)/documents/usernames/$(uname))
+          && getAfter(/databases/$(database)/documents/usernames/$(uname)).data.uid == uid
+        );
+    }
+
+    // Owner-only user profile documents (strict UID isolation, no list)
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid);
+
+      allow create: if isVerified()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasAtomicUsernameLink(uid, incoming().username);
+
+      allow update: if isVerified()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().memberSince == existing().memberSince
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'username', 'bio', 'photoURL', 'bannerURL',
+          'avatarPosition', 'bannerPosition', 'updatedAt'
+        ])
+        && hasAtomicUsernameLink(uid, incoming().username);
+
+      allow delete: if isVerified() && isValidId(uid) && isOwner(uid);
+
+      // Favorites subcollection (deduplicated by trackId)
+      match /favorites/{trackId} {
+        allow get: if isValidId(uid) && isValidId(trackId) && isOwner(uid);
+        allow list: if isOwner(uid) && resource.data.ownerUid == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(uid)
+          && isValidId(trackId)
+          && isOwner(uid)
+          && isValidSavedTrack(incoming(), uid, trackId)
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        allow update: if isVerified()
+          && isValidId(uid)
+          && isValidId(trackId)
+          && isOwner(uid)
+          && isValidSavedTrack(incoming(), uid, trackId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().id == existing().id
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'artist', 'duration', 'durationFormatted', 'thumbnail', 'category', 'addedAt', 'playedAt'
+          ]);
+
+        allow delete: if isVerified() && isValidId(uid) && isValidId(trackId) && isOwner(uid);
+      }
+
+      // History subcollection (deduplicated by trackId)
+      match /history/{trackId} {
+        allow get: if isValidId(uid) && isValidId(trackId) && isOwner(uid);
+        allow list: if isOwner(uid) && resource.data.ownerUid == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(uid)
+          && isValidId(trackId)
+          && isOwner(uid)
+          && isValidSavedTrack(incoming(), uid, trackId)
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        allow update: if isVerified()
+          && isValidId(uid)
+          && isValidId(trackId)
+          && isOwner(uid)
+          && isValidSavedTrack(incoming(), uid, trackId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().id == existing().id
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'artist', 'duration', 'durationFormatted', 'thumbnail', 'category', 'addedAt', 'playedAt'
+          ]);
+
+        allow delete: if isVerified() && isValidId(uid) && isValidId(trackId) && isOwner(uid);
+      }
+
+      // Playlists subcollection
+      match /playlists/{playlistId} {
+        allow get: if isValidId(uid) && isValidId(playlistId) && isOwner(uid);
+        allow list: if isOwner(uid) && resource.data.ownerUid == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(uid)
+          && isValidId(playlistId)
+          && isOwner(uid)
+          && isValidPlaylist(incoming(), uid, playlistId)
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        allow update: if isVerified()
+          && isValidId(uid)
+          && isValidId(playlistId)
+          && isOwner(uid)
+          && isValidPlaylist(incoming(), uid, playlistId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'coverGradient', 'coverImage', 'tracks', 'updatedAt'
+          ]);
+
+        allow delete: if isVerified() && isValidId(uid) && isValidId(playlistId) && isOwner(uid);
+      }
+
+      // Settings subcollection (prefs document only)
+      match /settings/{docId} {
+        allow get: if isValidId(uid) && docId == 'prefs' && isOwner(uid);
+
+        allow create: if isVerified()
+          && isValidId(uid)
+          && docId == 'prefs'
+          && isOwner(uid)
+          && isValidUserPrefs(incoming(), uid)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        allow update: if isVerified()
+          && isValidId(uid)
+          && docId == 'prefs'
+          && isOwner(uid)
+          && isValidUserPrefs(incoming(), uid)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'mode', 'accentColorId', 'contentTopic', 'autoPlayNext', 'strictFilter',
+            'defaultMode', 'animationSpeed', 'audioQuality', 'hapticFeedback',
+            'visualizerEnabled', 'followedChannels', 'updatedAt'
+          ]);
+
+        allow delete: if isVerified() && isValidId(uid) && docId == 'prefs' && isOwner(uid);
+      }
+    }
+
+    // Atomic username uniqueness registry (no list)
+    match /usernames/{username} {
+      allow get: if isVerified() && isValidUsernameId(username);
+
+      allow create: if isVerified()
+        && isValidUsernameId(username)
+        && isValidUsernameClaim(incoming())
+        && incoming().createdAt == request.time
+        && !exists(/databases/$(database)/documents/usernames/$(username))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
+
+      allow delete: if isVerified()
+        && isValidUsernameId(username)
+        && existing().uid == request.auth.uid;
+    }
+  }
+}

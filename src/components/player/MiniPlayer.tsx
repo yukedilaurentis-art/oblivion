@@ -157,7 +157,7 @@ export const MiniPlayer: React.FC = () => {
           : 'transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 200ms ease',
         touchAction: 'pan-y',
       }}
-      className="fixed bottom-[calc(78px+env(safe-area-inset-bottom))] left-4 right-4 max-w-md mx-auto z-40 cursor-pointer group animate-fade-in select-none"
+      className="fixed bottom-[calc(5.6rem+env(safe-area-inset-bottom,0px))] left-4 right-4 max-w-md mx-auto z-[46] cursor-pointer group animate-fade-in select-none"
     >
       <div
         className={`relative overflow-hidden rounded-[28px] border backdrop-blur-2xl px-2 py-1.5 transition-colors duration-200 active:scale-[0.99] ${

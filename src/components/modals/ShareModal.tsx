@@ -19,9 +19,13 @@ export const ShareModal: React.FC<ShareModalProps> = ({ track, isOpen, onClose }
   const titleText = isLight ? 'text-slate-900' : 'text-white';
   const mutedText = isLight ? 'text-slate-500' : 'text-zinc-400';
 
-  const shareUrl = `https://www.youtube.com/watch?v=${track.id}`;
+  const safeVideoId = /^[a-zA-Z0-9_-]{11}$/.test(track.id) ? track.id : '';
+  const shareUrl = safeVideoId
+    ? `https://www.youtube.com/watch?v=${encodeURIComponent(safeVideoId)}`
+    : '';
 
   const handleCopy = () => {
+    if (!shareUrl) return;
     navigator.clipboard.writeText(shareUrl).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
@@ -112,19 +116,21 @@ export const ShareModal: React.FC<ShareModalProps> = ({ track, isOpen, onClose }
           </div>
         </div>
 
-        <a
-          href={shareUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className={`w-full py-3.5 rounded-2xl border flex items-center justify-center gap-2 text-sm font-medium transition-colors ${
-            isLight
-              ? 'bg-slate-900/5 border-slate-900/10 text-slate-800 hover:bg-slate-900/10'
-              : 'bg-white/5 border-white/10 text-zinc-200 hover:text-white hover:bg-white/10'
-          }`}
-        >
-          <ExternalLink className="w-4 h-4" />
-          Abrir Vídeo Original
-        </a>
+        {shareUrl && (
+          <a
+            href={shareUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`w-full py-3.5 rounded-2xl border flex items-center justify-center gap-2 text-sm font-medium transition-colors ${
+              isLight
+                ? 'bg-slate-900/5 border-slate-900/10 text-slate-800 hover:bg-slate-900/10'
+                : 'bg-white/5 border-white/10 text-zinc-200 hover:text-white hover:bg-white/10'
+            }`}
+          >
+            <ExternalLink className="w-4 h-4" />
+            Abrir Vídeo Original
+          </a>
+        )}
       </div>
     </div>
   );

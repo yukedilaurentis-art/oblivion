@@ -271,6 +271,8 @@ jobs:
           set_str "NSCameraUsageDescription" "Este app pode usar a camera para recursos visuais ou captura de imagem escolhida pelo usuario."
           set_str "NSPhotoLibraryUsageDescription" "Este app acessa sua galeria apenas para selecionar imagens de perfil ou capas de playlist."
           set_str "NSPhotoLibraryAddUsageDescription" "Este app pode salvar imagens escolhidas por voce na sua galeria."
+          set_str "NSMicrophoneUsageDescription" "Este app usa o microfone apenas quando voce toca na busca por voz."
+          set_str "NSSpeechRecognitionUsageDescription" "Este app usa o reconhecimento de fala apenas para preencher sua busca por voz."
           set_bool "UIViewControllerBasedStatusBarAppearance" "true"
           set_bool "ITSAppUsesNonExemptEncryption" "false"
           plutil -lint "$PLIST"

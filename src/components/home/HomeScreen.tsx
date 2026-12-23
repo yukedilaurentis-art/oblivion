@@ -1,24 +1,75 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useAudio } from '../../context/AudioContext';
-import { Track } from '../../types/player';
-import { AddToPlaylistModal } from '../modals/AddToPlaylistModal';
-import { ShareModal } from '../modals/ShareModal';
+import { HomeSection, Track } from '../../types/player';
+import { searchYouTubeOnline } from '../../utils/youtube';
+import { isCapacitorNative } from '../../utils/native';
 import { OblivionIcon } from '../common/OblivionIcon';
 import {
   Play,
   Pause,
-  Flame,
   Heart,
-  BookOpen,
-  Radio,
-  Loader2,
+  Sparkles,
   RefreshCw,
-  Skull,
-  Tv,
-  Moon,
+  Radio,
 } from 'lucide-react';
 
-export const HomeScreen: React.FC = () => {
+function shuffleArray<T>(list: T[]): T[] {
+  const arr = [...list];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function dedupeTracks(list: Track[]): Track[] {
+  const seen = new Set<string>();
+  const out: Track[] = [];
+  for (const t of list) {
+    if (!t?.id || seen.has(t.id)) continue;
+    seen.add(t.id);
+    out.push(t);
+  }
+  return out;
+}
+
+function readChannelCounts(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem('oblivion_channel_counts_v1');
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, number> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (typeof val === 'number') {
+        out[key] = val;
+      } else if (val && typeof val === 'object' && typeof (val as any).count === 'number') {
+        out[String((val as any).name || key)] = (val as any).count;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+const NATIVE_OUTROS_QUERIES = [
+  'tecnologia ciencia inovacao brasil',
+  'historia misterios documentario brasil',
+  'filosofia reflexao desenvolvimento pessoal brasil',
+  'musica acustica instrumental relaxante',
+  'cultura cinema series analise brasil',
+  'biografias casos reais podcast brasil',
+  'astronomia universo curiosidades brasil',
+  'terror relatos historias brasil',
+];
+
+interface HomeScreenProps {
+  isActive?: boolean;
+}
+
+export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
   const {
     currentTrack,
     isPlaying,
@@ -26,241 +77,595 @@ export const HomeScreen: React.FC = () => {
     togglePlayPause,
     isFavorite,
     toggleFavorite,
+    favorites,
+    history,
+    followedChannels,
+    recentSearches,
     currentAccent,
     openChannelModal,
-    homeOverviewData,
-    isHomeLoaded,
-    fetchHomeOverview,
     recommendedLatest,
-    isRecommendedLatestLoading,
     fetchRecommendedLatest,
     themeSettings,
+    firebaseUser,
   } = useAudio();
 
-  const isLight = themeSettings.mode === 'light';
+  const topic = (themeSettings.contentTopic || '').trim();
+  const uidKey = firebaseUser?.uid || 'guest';
+  const cacheKey = `oblivion_home_recs_v2_${uidKey}_${topic.toLowerCase() || 'default'}`;
 
-  const [modalPlaylistTrack, setModalPlaylistTrack] = useState<Track | null>(null);
-  const [modalShareTrack, setModalShareTrack] = useState<Track | null>(null);
-  const [refreshSeed, setRefreshSeed] = useState<number>(0);
-  const [showRefreshToast, setShowRefreshToast] = useState<boolean>(false);
-  const [isRefreshingManual, setIsRefreshingManual] = useState<boolean>(false);
-
-  // Infinite Scroll state for "Outros" category
-  const [outrosPage, setOutrosPage] = useState<number>(1);
-  const [outrosItems, setOutrosItems] = useState<Track[]>([]);
-  const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
-
-  // Fetch home overview and latest upload from most-watched channel on mount
-  useEffect(() => {
-    fetchHomeOverview();
-    fetchRecommendedLatest();
-  }, [fetchHomeOverview, fetchRecommendedLatest]);
-
-  // Handle Home tab refresh event (only place where suggestions refresh)
-  useEffect(() => {
-    const handleHomeRefresh = async () => {
-      setIsRefreshingManual(true);
-      setRefreshSeed((prev) => prev + 1);
-      await Promise.all([fetchHomeOverview(true), fetchRecommendedLatest(true)]);
-      setIsRefreshingManual(false);
-      setShowRefreshToast(true);
-      setTimeout(() => setShowRefreshToast(false), 2000);
-    };
-
-    window.addEventListener('oblivion-refresh-home', handleHomeRefresh);
-    return () => window.removeEventListener('oblivion-refresh-home', handleHomeRefresh);
-  }, [fetchHomeOverview, fetchRecommendedLatest]);
-
-  // Deterministic shuffle with seed offset (does NOT depend on playback history)
-  const shuffleWithSeed = <T,>(arr: T[], seed: number): T[] => {
-    const array = [...arr];
-    if (seed === 0) return array;
-    for (let i = array.length - 1; i > 0; i--) {
-      const j = Math.floor((i + seed * 7) % array.length);
-      [array[i], array[j]] = [array[j], array[i]];
+  const [sections, setSections] = useState<HomeSection[]>(() => {
+    try {
+      const raw = localStorage.getItem(cacheKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.sections)) return parsed.sections;
+      }
+    } catch {
+      // ignore
     }
-    return array;
+    return [];
+  });
+  const [outrosVideos, setOutrosVideos] = useState<Track[]>(() => {
+    try {
+      const raw = localStorage.getItem(cacheKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.outros)) return parsed.outros;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+
+  const [isLoading, setIsLoading] = useState<boolean>(sections.length === 0);
+  const [isRefreshingManual, setIsRefreshingManual] = useState<boolean>(false);
+  const [isLoadingMoreOutros, setIsLoadingMoreOutros] = useState<boolean>(false);
+  const [selectedFilter, setSelectedFilter] = useState<'all' | 'forYou' | 'fromChannels' | 'live'>('all');
+  const [headerVisible, setHeaderVisible] = useState<boolean>(true);
+
+  const outrosPageRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const lastScrollYRef = useRef(0);
+  const scrollTickingRef = useRef(false);
+
+  const signalsRef = useRef({
+    topic,
+    recentSearches,
+    followedChannels,
+    history,
+    favorites,
+  });
+  signalsRef.current = {
+    topic,
+    recentSearches,
+    followedChannels,
+    history,
+    favorites,
   };
 
-  // Memoize recommendation sections strictly from homeOverviewData & refreshSeed
-  // so selecting or playing a track NEVER alters suggestions on the Home screen.
-  const {
-    musicRecs,
-    terrorRecs,
-    humorLivesRecs,
-    storiesRecs,
-    relaxationRecs,
-    outrosPool,
-  } = useMemo(() => {
-    const paraVoceServer = homeOverviewData?.paraVoce || [];
-    const topBrasilServer = homeOverviewData?.sections?.topBrasil || [];
-    const terrorServer = homeOverviewData?.sections?.terror || [];
-    const humorLivesServer = homeOverviewData?.sections?.humorLives || [];
-    const podcastServer = homeOverviewData?.sections?.podcast || [];
-    const relaxServer = homeOverviewData?.sections?.relax || [];
-    const sertanejoServer = homeOverviewData?.sections?.sertanejo || [];
-    const popHitsServer = homeOverviewData?.sections?.popHits || [];
-
-    const dedupe = (list: Track[]) => Array.from(new Map(list.map((t) => [t.id, t])).values());
-
-    const music = dedupe(
-      shuffleWithSeed(
-        [...paraVoceServer, ...topBrasilServer, ...sertanejoServer, ...popHitsServer],
-        refreshSeed
-      )
-    );
-    const terror = dedupe(shuffleWithSeed(terrorServer, refreshSeed + 1));
-    const humorLives = dedupe(shuffleWithSeed(humorLivesServer, refreshSeed + 2));
-    const stories = dedupe(shuffleWithSeed(podcastServer, refreshSeed + 3));
-    const relaxation = dedupe(shuffleWithSeed(relaxServer, refreshSeed + 4));
-
-    const allMixed = dedupe(
-      shuffleWithSeed(
-        [
-          ...paraVoceServer,
-          ...topBrasilServer,
-          ...terrorServer,
-          ...humorLivesServer,
-          ...podcastServer,
-          ...relaxServer,
-          ...sertanejoServer,
-          ...popHitsServer,
-        ],
-        refreshSeed + 10
-      )
-    );
-
-    return {
-      musicRecs: music,
-      terrorRecs: terror,
-      humorLivesRecs: humorLives,
-      storiesRecs: stories,
-      relaxationRecs: relaxation,
-      outrosPool: allMixed,
-    };
-  }, [homeOverviewData, refreshSeed]);
-
+  const shownIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    setOutrosItems(outrosPool);
-    setOutrosPage(1);
-  }, [outrosPool]);
+    const ids = new Set<string>();
+    sections.forEach((s) => s.videos.forEach((v) => ids.add(v.id)));
+    outrosVideos.forEach((v) => ids.add(v.id));
+    shownIdsRef.current = ids;
+  }, [sections, outrosVideos]);
 
-  const loadMoreOutros = () => {
-    setIsLoadingMore(true);
-    setTimeout(() => {
-      const nextPage = outrosPage + 1;
-      const extraItems: Track[] = outrosPool.map((t, idx) => ({
-        ...t,
-        id: t.id,
-        playsCount: (t.playsCount || 50000) + nextPage * 1234,
-        tags: [...(t.tags || []), `p-${nextPage}-${idx}`],
+  const loadRecommendations = useCallback(
+    async (forceRefresh = false) => {
+      const sig = signalsRef.current;
+      const channelCounts = readChannelCounts();
+      const followedNames = sig.followedChannels.map((c) => c.name).filter(Boolean);
+      const recentQueries = sig.recentSearches.slice(0, 6);
+      const historyLight = sig.history.slice(0, 25).map((h) => ({
+        id: h.track.id,
+        title: h.track.title,
+        artist: h.track.artist,
       }));
-      const shuffledExtra = shuffleWithSeed(extraItems, nextPage * 5);
-      setOutrosItems((prev) => [...prev, ...shuffledExtra]);
-      setOutrosPage(nextPage);
-      setIsLoadingMore(false);
-    }, 350);
-  };
+      const favLight = sig.favorites.slice(0, 25).map((t) => ({
+        id: t.id,
+        title: t.title,
+        artist: t.artist,
+      }));
 
+      try {
+        if (isCapacitorNative()) {
+          const topCh =
+            followedNames[0] ||
+            Object.entries(channelCounts).sort((a, b) => b[1] - a[1])[0]?.[0] ||
+            historyLight[0]?.artist;
+
+          const chQuery = topCh || 'canais recomendados brasil';
+          const simQuery = topCh ? `canais parecidos com ${topCh} brasil` : 'podcasts brasil';
+
+          const [chDirect, chSimilar, sono, psico, curios, cortes, humor, outrosInit, liveRaw] = await Promise.all([
+            searchYouTubeOnline(chQuery, 8, { fast: true }),
+            searchYouTubeOnline(simQuery, 8, { fast: true }),
+            searchYouTubeOnline('sono relaxamento chuva lofi dormir brasil', 10, { fast: true }),
+            searchYouTubeOnline('psicologia comportamento humano mente brasil', 10, { fast: true }),
+            searchYouTubeOnline('curiosidades fatos interessantes ciencia brasil', 10, { fast: true }),
+            searchYouTubeOnline('cortes de lives podcast brasil', 10, { fast: true }),
+            searchYouTubeOnline('humor comedia stand up brasil', 10, { fast: true }),
+            searchYouTubeOnline('podcasts historias brasil', 10, { fast: true }),
+            searchYouTubeOnline(sig.topic ? `${sig.topic} ao vivo brasil` : 'ao vivo brasil', 12, { fast: true }),
+          ]);
+
+          const mergedChannels = dedupeTracks([...chDirect, ...chSimilar]);
+          const used = new Set<string>();
+          const takeUnique = (list: Track[], limit: number) => {
+            const out: Track[] = [];
+            for (const v of shuffleArray(list)) {
+              if (!v?.id || used.has(v.id)) continue;
+              used.add(v.id);
+              out.push(v);
+              if (out.length >= limit) break;
+            }
+            return out;
+          };
+
+          const forYou = takeUnique([...mergedChannels, ...curios, ...humor, ...psico], 14);
+          const fromChannels = takeUnique(mergedChannels, 14);
+
+          const built: HomeSection[] = [];
+          if (forYou.length > 0) built.push({ key: 'forYou', title: 'Para você', videos: forYou });
+          if (fromChannels.length > 0) built.push({ key: 'fromChannels', title: 'Dos seus canais', videos: fromChannels });
+
+          const extraDefs = [
+            { key: 'sonoRelax', title: 'Sono e relaxamento', list: sono },
+            { key: 'psicologia', title: 'Psicologia', list: psico },
+            { key: 'curiosidades', title: 'Curiosidades', list: curios },
+            { key: 'cortesLives', title: 'Cortes de lives', list: cortes },
+            { key: 'humor', title: 'Humor', list: humor },
+          ];
+          for (const d of shuffleArray(extraDefs)) {
+            const videos = takeUnique(d.list, 10);
+            if (videos.length > 0) built.push({ key: d.key, title: d.title, videos });
+          }
+
+          const liveOnly = dedupeTracks(liveRaw.filter((t) => t.isLive === true)).slice(0, 14);
+          if (liveOnly.length > 0) built.push({ key: 'live', title: 'Ao vivo', videos: liveOnly });
+
+          const outros = takeUnique(outrosInit, 10);
+          outrosPageRef.current = 0;
+
+          if (built.length > 0) {
+            setSections(built);
+            setOutrosVideos(outros);
+            try {
+              localStorage.setItem(cacheKey, JSON.stringify({ sections: built, outros }));
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          const res = await fetch('/api/recommendations', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            cache: 'no-store',
+            body: JSON.stringify({
+              contentTopic: sig.topic,
+              recentSearches: recentQueries,
+              followedChannels: followedNames,
+              history: historyLight,
+              favorites: favLight,
+              channelCounts,
+              refresh: forceRefresh,
+            }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            const incomingSections: HomeSection[] = Array.isArray(data?.sections) ? data.sections : [];
+            const incomingOutros: Track[] = Array.isArray(data?.outros) ? data.outros : [];
+            const validSections = incomingSections.filter((s) => Array.isArray(s.videos) && s.videos.length > 0);
+            outrosPageRef.current = 0;
+
+            if (validSections.length > 0) {
+              setSections(validSections);
+              setOutrosVideos(incomingOutros);
+              try {
+                localStorage.setItem(
+                  cacheKey,
+                  JSON.stringify({ sections: validSections, outros: incomingOutros })
+                );
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      } catch {
+        // keep cached recommendations
+      } finally {
+        setIsLoading(false);
+        setIsRefreshingManual(false);
+      }
+    },
+    [cacheKey]
+  );
+
+  const loadMoreOutros = useCallback(async () => {
+    if (loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    setIsLoadingMoreOutros(true);
+
+    const page = outrosPageRef.current;
+    outrosPageRef.current += 1;
+    const sig = signalsRef.current;
+
+    try {
+      let incoming: Track[] = [];
+      if (isCapacitorNative()) {
+        const q = NATIVE_OUTROS_QUERIES[page % NATIVE_OUTROS_QUERIES.length];
+        const fetched = await searchYouTubeOnline(q, 12, { fast: true });
+        incoming = shuffleArray(fetched).filter((v) => !shownIdsRef.current.has(v.id)).slice(0, 8);
+      } else {
+        const res = await fetch('/api/recommendations-more', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({
+            page,
+            contentTopic: sig.topic,
+            recentSearches: sig.recentSearches.slice(0, 4),
+            excludeIds: Array.from(shownIdsRef.current),
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          incoming = Array.isArray(data?.videos) ? data.videos : [];
+        }
+      }
+
+      if (incoming.length > 0) {
+        setOutrosVideos((prev) => dedupeTracks([...prev, ...incoming]));
+      }
+    } catch {
+      // silent continuous-scroll error handling
+    } finally {
+      loadingMoreRef.current = false;
+      setIsLoadingMoreOutros(false);
+    }
+  }, []);
+
+  // Load cache + fetch fresh recommendations when topic or account changes
+  useEffect(() => {
+    setSelectedFilter('all');
+    let hasCache = false;
+    try {
+      const raw = localStorage.getItem(cacheKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.sections) && parsed.sections.length > 0) {
+          setSections(parsed.sections);
+          setOutrosVideos(Array.isArray(parsed?.outros) ? parsed.outros : []);
+          hasCache = true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    if (!hasCache) setIsLoading(true);
+    loadRecommendations(false);
+    fetchRecommendedLatest(false);
+  }, [cacheKey, loadRecommendations, fetchRecommendedLatest]);
+
+  // YouTube-style collapsible header on HomeScreen only
+  useEffect(() => {
+    if (!isActive) return;
+    const LIMIAR_ESCONDER = 8;
+    const LIMIAR_MOSTRAR = 4;
+    const getScrollY = () => window.scrollY || document.documentElement.scrollTop || 0;
+    lastScrollYRef.current = getScrollY();
+
+    const onScroll = () => {
+      if (scrollTickingRef.current) return;
+      scrollTickingRef.current = true;
+      window.requestAnimationFrame(() => {
+        const y = getScrollY();
+        const alturaCabecalho = headerRef.current?.offsetHeight || 120;
+        if (y <= alturaCabecalho) {
+          setHeaderVisible(true);
+        } else if (y - lastScrollYRef.current > LIMIAR_ESCONDER) {
+          setHeaderVisible(false);
+        } else if (lastScrollYRef.current - y > LIMIAR_MOSTRAR) {
+          setHeaderVisible(true);
+        }
+        lastScrollYRef.current = y;
+        scrollTickingRef.current = false;
+      });
+    };
+
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, [isActive]);
+
+  // Manual refresh (button on Home header or tapping active Início tab)
+  useEffect(() => {
+    const onRefresh = () => {
+      setHeaderVisible(true);
+      setIsRefreshingManual(true);
+      loadRecommendations(true);
+      fetchRecommendedLatest(true);
+    };
+    window.addEventListener('oblivion-refresh-home', onRefresh);
+    return () => window.removeEventListener('oblivion-refresh-home', onRefresh);
+  }, [loadRecommendations, fetchRecommendedLatest]);
+
+  // Continuous loading observer for "Outros"
+  useEffect(() => {
+    if (!isActive || selectedFilter !== 'all') return;
+    const node = sentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && !isLoading) {
+          loadMoreOutros();
+        }
+      },
+      { rootMargin: '420px 0px' }
+    );
+
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isActive, selectedFilter, isLoading, loadMoreOutros, outrosVideos.length]);
+
+  const forYouTracks = useMemo(() => {
+    return dedupeTracks(sections.find((s) => s.key === 'forYou')?.videos || []);
+  }, [sections]);
+
+  const fromChannelsTracks = useMemo(() => {
+    return dedupeTracks(sections.find((s) => s.key === 'fromChannels')?.videos || []);
+  }, [sections]);
+
+  const liveTracks = useMemo(() => {
+    const sectionLive = sections.find((s) => s.key === 'live')?.videos || [];
+    const fromAllSections = sections.flatMap((s) => s.videos).filter((v) => v.isLive === true);
+    const fromOutros = outrosVideos.filter((v) => v.isLive === true);
+    return dedupeTracks([...sectionLive, ...fromAllSections, ...fromOutros]);
+  }, [sections, outrosVideos]);
+
+  const categorySections = useMemo(
+    () =>
+      sections.filter(
+        (s) => s.key !== 'forYou' && s.key !== 'fromChannels' && s.key !== 'live' && s.videos.length > 0
+      ),
+    [sections]
+  );
+
+  const heroTrack: Track | null =
+    recommendedLatest || forYouTracks[0] || fromChannelsTracks[0] || null;
+  const isHeroPlaying = Boolean(heroTrack && currentTrack?.id === heroTrack.id && isPlaying);
+
+  const isLight = themeSettings.mode === 'light';
   const titleText = isLight ? 'text-slate-900' : 'text-white';
   const secondaryText = isLight ? 'text-slate-600' : 'text-zinc-300';
   const mutedText = isLight ? 'text-slate-500' : 'text-zinc-400';
   const skeletonBg = isLight ? 'bg-slate-900/10' : 'bg-white/10';
-  const skeletonBgSoft = isLight ? 'bg-slate-900/5' : 'bg-white/5';
-  const cardBorderHover = isLight
-    ? 'hover:border-slate-900/20'
-    : 'hover:border-white/25';
+  const skeletonSoft = isLight ? 'bg-slate-900/5' : 'bg-white/5';
+  const chipInactive = isLight
+    ? 'bg-white/60 border-slate-900/10 text-slate-600 hover:text-slate-900'
+    : 'bg-white/[0.06] border-white/10 text-zinc-400 hover:text-white';
 
-  const isRecommendedPlaying = Boolean(
-    recommendedLatest && currentTrack?.id === recommendedLatest.id && isPlaying
-  );
-
-  return (
-    <div className="pb-36 pt-[calc(1.25rem+env(safe-area-inset-top))] px-4 max-w-lg mx-auto space-y-7 animate-fade-in select-none">
-      {/* Top Header */}
+  const renderTrackCard = (track: Track, list: Track[], keyPrefix: string, wide = false) => (
+    <div
+      key={`${keyPrefix}-${track.id}`}
+      className={`${
+        wide ? 'w-full' : 'w-56 shrink-0'
+      } p-2.5 rounded-3xl glass-panel space-y-2.5 transition-transform hover:scale-[1.01]`}
+    >
       <div
-        className={`flex items-center justify-between border-b pb-3.5 ${
+        onClick={() => playTrack(track, list)}
+        className={`relative w-full aspect-video rounded-2xl overflow-hidden cursor-pointer border ${
           isLight ? 'border-slate-900/10' : 'border-white/10'
         }`}
       >
-        <div className="flex items-center gap-3">
-          <OblivionIcon size={26} />
-          <h1 className={`text-xl font-bold tracking-tight font-sans ${titleText}`}>
-            Oblivion
-          </h1>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {showRefreshToast && (
-            <span
-              className={`text-xs font-semibold px-3 py-1.5 rounded-full animate-fade-in backdrop-blur-xl border ${
-                isLight
-                  ? 'text-violet-700 bg-violet-100/80 border-violet-300/60'
-                  : 'text-violet-300 bg-violet-950/60 border-violet-700/40'
-              }`}
-            >
-              Atualizado
-            </span>
-          )}
-
-          <button
-            onClick={() => window.dispatchEvent(new CustomEvent('oblivion-refresh-home'))}
-            aria-label="Atualizar página inicial"
-            title="Atualizar página inicial"
-            className={`min-w-[44px] min-h-[44px] rounded-2xl glass-panel flex items-center justify-center transition-transform active:scale-90 ${secondaryText} ${cardBorderHover}`}
+        <img
+          src={track.highResThumbnail || track.thumbnail}
+          alt={track.title}
+          loading="lazy"
+          decoding="async"
+          onError={(e) => {
+            const img = e.currentTarget;
+            if (img.src !== track.thumbnail) img.src = track.thumbnail;
+          }}
+          className="w-full h-full object-cover"
+        />
+        {wide && track.isLive ? (
+          <div className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-lg bg-rose-600/95 backdrop-blur-md text-[10px] font-bold uppercase tracking-wide text-white border border-white/20 flex items-center gap-1">
+            <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+            AO VIVO
+          </div>
+        ) : wide && track.durationFormatted ? (
+          <div className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-lg bg-black/75 backdrop-blur-md text-[10px] font-mono font-bold text-white border border-white/15">
+            {track.durationFormatted}
+          </div>
+        ) : null}
+      </div>
+      <div className="flex items-start justify-between gap-2 px-0.5">
+        <div className="min-w-0 flex-1">
+          <p
+            onClick={() => playTrack(track, list)}
+            className={`${wide ? 'text-sm line-clamp-2' : 'text-xs truncate'} font-bold cursor-pointer ${titleText}`}
           >
-            <RefreshCw className={`w-4 h-4 ${isRefreshingManual ? 'animate-spin' : ''}`} />
+            {track.title}
+          </p>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openChannelModal(track.artist);
+            }}
+            className={`${wide ? 'text-xs mt-0.5' : 'text-[11px]'} truncate hover:underline text-left block w-full ${mutedText}`}
+          >
+            {track.artist}
           </button>
         </div>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleFavorite(track);
+          }}
+          className={`p-1.5 rounded-lg shrink-0 ${
+            isFavorite(track.id) ? 'text-rose-500' : mutedText
+          }`}
+        >
+          <Heart className={`w-4 h-4 ${isFavorite(track.id) ? 'fill-rose-500' : ''}`} />
+        </button>
       </div>
+    </div>
+  );
 
-      {/* Hero Recommendation Box (Exact dimensions/style of original "Continuar Ouvindo") */}
-      {isRecommendedLatestLoading && !recommendedLatest ? (
-        <div className="relative overflow-hidden rounded-3xl glass-panel p-5 animate-pulse">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-4 min-w-0 flex-1">
+  return (
+    <div className="pb-36 pt-[calc(8.25rem+env(safe-area-inset-top))] px-4 max-w-lg mx-auto space-y-6 select-none">
+      {/* Home-only Collapsible Header with the exact same iOS blur gradient layer (no divider line) */}
+      {isActive && createPortal(
+        <header
+          ref={headerRef}
+          className="app-fixed-header app-home-collapsible-header select-none"
+          style={{
+            transform: headerVisible ? 'translateY(0)' : 'translateY(-100%)',
+          }}
+        >
+          <div className="app-fixed-header-inner max-w-lg mx-auto px-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="app-fixed-header-item flex items-center gap-3">
+                <OblivionIcon size={26} />
+                <h1 className={`text-xl font-bold tracking-tight font-sans ${titleText}`}>
+                  Oblivion
+                </h1>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new CustomEvent('oblivion-refresh-home'))}
+                aria-label="Atualizar"
+                className={`app-fixed-header-item min-w-[44px] min-h-[44px] rounded-2xl glass-panel flex items-center justify-center transition-transform active:scale-90 ${secondaryText}`}
+              >
+                <RefreshCw className={`w-4 h-4 ${isRefreshingManual ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+
+            {/* Filter Pills: Todos, Para você, Dos seus canais, Ao vivo */}
+            <div className="app-fixed-header-item flex items-center gap-2 overflow-x-auto no-scrollbar">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFilter('all');
+                  setHeaderVisible(true);
+                }}
+                className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all ${
+                  selectedFilter === 'all'
+                    ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
+                    : chipInactive
+                }`}
+              >
+                Todos
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFilter('forYou');
+                  setHeaderVisible(true);
+                }}
+                className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all ${
+                  selectedFilter === 'forYou'
+                    ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
+                    : chipInactive
+                }`}
+              >
+                Para você
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFilter('fromChannels');
+                  setHeaderVisible(true);
+                }}
+                className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all ${
+                  selectedFilter === 'fromChannels'
+                    ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
+                    : chipInactive
+                }`}
+              >
+                Dos seus canais
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFilter('live');
+                  setHeaderVisible(true);
+                }}
+                className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all ${
+                  selectedFilter === 'live'
+                    ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
+                    : chipInactive
+                }`}
+              >
+                Ao vivo
+              </button>
+            </div>
+          </div>
+        </header>,
+        document.body
+      )}
+
+      {/* Compact Hero "Recentes" Card (only in Todos) */}
+      {selectedFilter === 'all' && (isLoading && !heroTrack ? (
+        <div className="relative overflow-hidden rounded-3xl glass-panel p-4 animate-pulse">
+          <div className="flex items-center justify-between gap-3.5">
+            <div className="flex items-center gap-3.5 min-w-0 flex-1">
               <div className={`w-16 h-16 rounded-2xl shrink-0 ${skeletonBg}`} />
               <div className="min-w-0 flex-1 space-y-2">
-                <div className={`h-2.5 w-24 rounded ${skeletonBgSoft}`} />
+                <div className={`h-2.5 w-20 rounded ${skeletonSoft}`} />
                 <div className={`h-3.5 w-4/5 rounded ${skeletonBg}`} />
-                <div className={`h-3 w-1/2 rounded ${skeletonBgSoft}`} />
+                <div className={`h-3 w-1/2 rounded ${skeletonSoft}`} />
               </div>
             </div>
             <div className={`w-16 h-9 rounded-2xl shrink-0 ${skeletonBg}`} />
           </div>
         </div>
-      ) : recommendedLatest ? (
-        <div className="relative overflow-hidden rounded-3xl glass-panel p-5 group">
-          <div className={`absolute -right-10 -bottom-10 w-44 h-44 rounded-full ${currentAccent.bgClass} opacity-20 filter blur-3xl pointer-events-none`} />
+      ) : heroTrack ? (
+        <div className="relative overflow-hidden rounded-3xl glass-panel p-4 group">
+          <div
+            className={`absolute -right-10 -bottom-10 w-40 h-40 rounded-full ${currentAccent.bgClass} opacity-20 filter blur-3xl pointer-events-none`}
+          />
 
-          <div className="relative z-10 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-4 min-w-0 flex-1">
+          <div className="relative z-10 flex items-center justify-between gap-3.5">
+            <div className="flex items-center gap-3.5 min-w-0 flex-1">
               <div
                 className={`relative w-16 h-16 rounded-2xl overflow-hidden shrink-0 shadow-lg border ${
                   isLight ? 'border-slate-900/10' : 'border-white/10'
                 }`}
               >
                 <img
-                  src={recommendedLatest.thumbnail}
-                  alt={recommendedLatest.title}
+                  src={heroTrack.thumbnail}
+                  alt={heroTrack.title}
+                  loading="lazy"
+                  decoding="async"
                   className="w-full h-full object-cover"
                 />
                 <button
+                  type="button"
                   onClick={() => {
-                    if (currentTrack?.id === recommendedLatest.id) {
+                    if (currentTrack?.id === heroTrack.id) {
                       togglePlayPause();
                     } else {
-                      playTrack(recommendedLatest, [recommendedLatest, ...musicRecs]);
+                      playTrack(heroTrack, [heroTrack, ...forYouTracks]);
                     }
                   }}
                   className={`absolute inset-0 bg-black/45 flex items-center justify-center text-white transition-opacity ${
-                    isRecommendedPlaying ? 'opacity-100' : 'opacity-80 group-hover:opacity-100'
+                    isHeroPlaying ? 'opacity-100' : 'opacity-80 group-hover:opacity-100'
                   }`}
                 >
-                  {isRecommendedPlaying ? (
-                    <Pause className="w-6 h-6 fill-current" />
+                  {isHeroPlaying ? (
+                    <Pause className="w-5 h-5 fill-current" />
                   ) : (
-                    <Play className="w-6 h-6 fill-current ml-0.5" />
+                    <Play className="w-5 h-5 fill-current ml-0.5" />
                   )}
                 </button>
               </div>
@@ -270,505 +675,216 @@ export const HomeScreen: React.FC = () => {
                   <span className={`text-[10px] font-bold uppercase tracking-widest ${currentAccent.textClass}`}>
                     Recentes
                   </span>
-                  {recommendedLatest.publishedAgo && (
+                  {heroTrack.publishedAgo && (
                     <span className={`text-[10px] font-medium truncate ${mutedText}`}>
-                      · {recommendedLatest.publishedAgo}
+                      · {heroTrack.publishedAgo}
                     </span>
                   )}
                 </div>
-                <h3
-                  onClick={() => playTrack(recommendedLatest, [recommendedLatest, ...musicRecs])}
+                <h2
+                  onClick={() => playTrack(heroTrack, [heroTrack, ...forYouTracks])}
                   className={`text-sm font-bold truncate mt-0.5 cursor-pointer ${titleText}`}
                 >
-                  {recommendedLatest.title}
-                </h3>
+                  {heroTrack.title}
+                </h2>
                 <button
-                  onClick={() => openChannelModal(recommendedLatest.artist)}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openChannelModal(heroTrack.artist);
+                  }}
                   className={`text-xs truncate hover:underline text-left block w-full ${mutedText}`}
                 >
-                  {recommendedLatest.artist}
+                  {heroTrack.artist}
                 </button>
               </div>
             </div>
 
             <button
+              type="button"
               onClick={() => {
-                if (currentTrack?.id === recommendedLatest.id) {
+                if (currentTrack?.id === heroTrack.id) {
                   togglePlayPause();
                 } else {
-                  playTrack(recommendedLatest, [recommendedLatest, ...musicRecs]);
+                  playTrack(heroTrack, [heroTrack, ...forYouTracks]);
                 }
               }}
               className={`px-4 py-2.5 rounded-2xl font-bold text-xs text-white ${currentAccent.bgClass} shadow-lg shrink-0 transition-transform active:scale-95`}
             >
-              {isRecommendedPlaying ? 'Tocando' : 'Ouvir'}
+              {isHeroPlaying ? 'Tocando' : 'Ouvir'}
             </button>
           </div>
         </div>
-      ) : null}
+      ) : null)}
 
-      {/* SECTION 1: SUGESTÕES (16:9 widescreen cards, matching PiP format) */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
+      {/* VIEW: "Para você" */}
+      {selectedFilter === 'forYou' && (
+        <section className="space-y-3">
           <h2 className={`text-xs font-bold uppercase tracking-widest flex items-center gap-2 ${titleText}`}>
-            <Flame className="w-4 h-4 text-rose-500" />
-            Sugestões
+            <Sparkles className={`w-4 h-4 ${currentAccent.textClass}`} />
+            Para você
           </h2>
-        </div>
+          <div className="space-y-3">
+            {forYouTracks.map((track) => renderTrackCard(track, forYouTracks, 'fy-list', true))}
+          </div>
+        </section>
+      )}
 
-        <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-2">
-          {!isHomeLoaded || musicRecs.length === 0 ? (
-            [1, 2, 3].map((i) => (
-              <div
-                key={`skeleton-sugestao-${i}`}
-                className="w-56 shrink-0 p-2.5 rounded-3xl glass-panel space-y-2.5 animate-pulse"
-              >
-                <div className={`w-full aspect-video rounded-2xl ${skeletonBg}`} />
-                <div className="space-y-1.5 px-0.5">
-                  <div className={`h-3 w-4/5 rounded ${skeletonBg}`} />
-                  <div className={`h-2.5 w-3/5 rounded ${skeletonBgSoft}`} />
-                </div>
-              </div>
-            ))
-          ) : (
-            musicRecs.map((track) => (
-              <div
-                key={`trending-${track.id}`}
-                className={`w-56 shrink-0 group space-y-2.5 p-2.5 rounded-3xl glass-panel transition-all hover:scale-[1.01] ${cardBorderHover}`}
-              >
-                <div
-                  onClick={() => playTrack(track, musicRecs)}
-                  className={`relative w-full aspect-video rounded-2xl overflow-hidden shadow-md border cursor-pointer ${
-                    isLight ? 'border-slate-900/10' : 'border-white/10'
-                  }`}
-                >
-                  <img
-                    src={track.highResThumbnail || track.thumbnail}
-                    alt={track.title}
-                    onError={(e) => {
-                      const img = e.currentTarget;
-                      if (img.src !== track.thumbnail) img.src = track.thumbnail;
-                    }}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                  />
-                  <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
-                    <div className={`p-2.5 rounded-full ${currentAccent.bgClass} text-white shadow-xl`}>
-                      <Play className="w-4 h-4 fill-current ml-0.5" />
-                    </div>
-                  </div>
-                </div>
-                <div className="px-0.5">
-                  <p
-                    onClick={() => playTrack(track, musicRecs)}
-                    className={`text-xs font-bold truncate cursor-pointer ${titleText}`}
-                  >
-                    {track.title}
-                  </p>
-                  <button
-                    onClick={() => openChannelModal(track.artist)}
-                    className={`text-[11px] truncate mt-0.5 hover:underline text-left block w-full ${mutedText}`}
-                  >
-                    {track.artist}
-                  </button>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
-      {/* SECTION 2: TERROR & CREEPYPASTAS */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
+      {/* VIEW: "Dos seus canais" (subscribed + similar channels merged) */}
+      {selectedFilter === 'fromChannels' && (
+        <section className="space-y-3">
           <h2 className={`text-xs font-bold uppercase tracking-widest flex items-center gap-2 ${titleText}`}>
-            <Skull className="w-4 h-4 text-purple-400" />
-            Terror & Creepypastas
+            <Radio className={`w-4 h-4 ${currentAccent.textClass}`} />
+            Dos seus canais
           </h2>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          {!isHomeLoaded || terrorRecs.length === 0 ? (
-            [1, 2, 3, 4].map((i) => (
-              <div
-                key={`skeleton-terror-${i}`}
-                className="p-3 rounded-2xl glass-panel space-y-2 animate-pulse"
-              >
-                <div className={`w-full aspect-video rounded-xl ${skeletonBg}`} />
-                <div className="space-y-1.5">
-                  <div className={`h-3 w-4/5 rounded ${skeletonBg}`} />
-                  <div className={`h-2.5 w-1/2 rounded ${skeletonBgSoft}`} />
-                </div>
-              </div>
-            ))
-          ) : (
-            terrorRecs.slice(0, 4).map((track) => (
-              <div
-                key={`terror-${track.id}`}
-                className={`p-3 rounded-2xl glass-panel space-y-2 transition-all hover:scale-[1.01] ${cardBorderHover}`}
-              >
-                <div
-                  onClick={() => playTrack(track, terrorRecs)}
-                  className={`relative w-full aspect-video rounded-xl overflow-hidden border cursor-pointer ${
-                    isLight ? 'border-slate-900/10' : 'border-white/10'
-                  }`}
-                >
-                  <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
-                  <div className="absolute inset-0 bg-black/35 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
-                    <Play className="w-5 h-5 text-white fill-current" />
-                  </div>
-                </div>
-                <div>
-                  <p
-                    onClick={() => playTrack(track, terrorRecs)}
-                    className={`text-xs font-bold truncate cursor-pointer ${titleText}`}
-                  >
-                    {track.title}
-                  </p>
-                  <button
-                    onClick={() => openChannelModal(track.artist)}
-                    className={`text-[11px] truncate hover:underline text-left block w-full ${mutedText}`}
-                  >
-                    {track.artist}
-                  </button>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
-      {/* SECTION 3: HUMOR & LIVES */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className={`text-xs font-bold uppercase tracking-widest flex items-center gap-2 ${titleText}`}>
-            <Tv className="w-4 h-4 text-amber-400" />
-            Humor & Lives
-          </h2>
-        </div>
-
-        <div className="space-y-2.5">
-          {!isHomeLoaded || humorLivesRecs.length === 0 ? (
-            [1, 2, 3, 4].map((i) => (
-              <div
-                key={`skeleton-humor-${i}`}
-                className="p-3.5 rounded-2xl glass-panel flex items-center justify-between animate-pulse"
-              >
-                <div className="flex items-center gap-3.5 flex-1">
-                  <div className={`w-24 aspect-video rounded-xl shrink-0 ${skeletonBg}`} />
-                  <div className="space-y-2 flex-1 min-w-0 pr-4">
-                    <div className={`h-3 w-3/4 rounded ${skeletonBg}`} />
-                    <div className={`h-2.5 w-1/2 rounded ${skeletonBgSoft}`} />
-                  </div>
-                </div>
-                <div className={`w-10 h-10 rounded-xl shrink-0 ${skeletonBgSoft}`} />
-              </div>
-            ))
-          ) : (
-            humorLivesRecs.slice(0, 4).map((track) => (
-              <div
-                key={`humor-${track.id}`}
-                className={`group flex items-center justify-between gap-3 p-3 rounded-2xl glass-panel transition-all ${cardBorderHover}`}
-              >
-                <div
-                  onClick={() => playTrack(track, humorLivesRecs)}
-                  className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
-                >
-                  <div
-                    className={`relative w-24 aspect-video rounded-xl overflow-hidden shrink-0 border ${
-                      isLight ? 'border-slate-900/10' : 'border-white/10'
-                    }`}
-                  >
-                    <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
-                  </div>
-
-                  <div className="min-w-0 flex-1">
-                    <p className={`text-xs font-bold truncate ${titleText}`}>{track.title}</p>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openChannelModal(track.artist);
-                      }}
-                      className={`text-[11px] truncate hover:underline block text-left ${mutedText}`}
-                    >
-                      {track.artist}
-                    </button>
-                    <p className={`text-[10px] font-mono mt-0.5 ${mutedText}`}>{track.durationFormatted}</p>
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => playTrack(track, humorLivesRecs)}
-                  className={`min-w-[44px] min-h-[44px] rounded-xl ${currentAccent.bgClass} text-white shadow-md flex items-center justify-center shrink-0 transition-transform active:scale-90`}
-                >
-                  <Play className="w-4 h-4 fill-current ml-0.5" />
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
-      {/* SECTION 4: PODCASTS & CONTOS */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className={`text-xs font-bold uppercase tracking-widest flex items-center gap-2 ${titleText}`}>
-            <BookOpen className="w-4 h-4 text-emerald-400" />
-            Podcasts & Contos
-          </h2>
-        </div>
-
-        <div className="space-y-2.5">
-          {!isHomeLoaded || storiesRecs.length === 0 ? (
-            [1, 2, 3, 4].map((i) => (
-              <div
-                key={`skeleton-story-${i}`}
-                className="p-3.5 rounded-2xl glass-panel flex items-center justify-between animate-pulse"
-              >
-                <div className="flex items-center gap-3.5 flex-1">
-                  <div className={`w-24 aspect-video rounded-xl shrink-0 ${skeletonBg}`} />
-                  <div className="space-y-2 flex-1 min-w-0 pr-4">
-                    <div className={`h-3 w-3/4 rounded ${skeletonBg}`} />
-                    <div className={`h-2.5 w-1/2 rounded ${skeletonBgSoft}`} />
-                  </div>
-                </div>
-                <div className={`w-10 h-10 rounded-xl shrink-0 ${skeletonBgSoft}`} />
-              </div>
-            ))
-          ) : (
-            storiesRecs.slice(0, 4).map((track) => (
-              <div
-                key={`story-${track.id}`}
-                className={`group flex items-center justify-between gap-3 p-3 rounded-2xl glass-panel transition-all ${cardBorderHover}`}
-              >
-                <div
-                  onClick={() => playTrack(track, storiesRecs)}
-                  className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer"
-                >
-                  <div
-                    className={`relative w-24 aspect-video rounded-xl overflow-hidden shrink-0 border ${
-                      isLight ? 'border-slate-900/10' : 'border-white/10'
-                    }`}
-                  >
-                    <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
-                  </div>
-
-                  <div className="min-w-0 flex-1">
-                    <p className={`text-xs font-bold truncate ${titleText}`}>{track.title}</p>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openChannelModal(track.artist);
-                      }}
-                      className={`text-[11px] truncate hover:underline block text-left ${mutedText}`}
-                    >
-                      {track.artist}
-                    </button>
-                    <p className={`text-[10px] font-mono mt-0.5 ${mutedText}`}>{track.durationFormatted}</p>
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => playTrack(track, storiesRecs)}
-                  className={`min-w-[44px] min-h-[44px] rounded-xl ${currentAccent.bgClass} text-white shadow-md flex items-center justify-center shrink-0 transition-transform active:scale-90`}
-                >
-                  <Play className="w-4 h-4 fill-current ml-0.5" />
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
-      {/* SECTION 5: RELAXAMENTO & SONO */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className={`text-xs font-bold uppercase tracking-widest flex items-center gap-2 ${titleText}`}>
-            <Moon className="w-4 h-4 text-violet-400" />
-            Relaxamento & Sono
-          </h2>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          {!isHomeLoaded || relaxationRecs.length === 0 ? (
-            [1, 2, 3, 4].map((i) => (
-              <div
-                key={`skeleton-relax-${i}`}
-                className="p-3 rounded-2xl glass-panel space-y-2 animate-pulse"
-              >
-                <div className={`w-full aspect-video rounded-xl ${skeletonBg}`} />
-                <div className="space-y-1.5">
-                  <div className={`h-3 w-4/5 rounded ${skeletonBg}`} />
-                  <div className={`h-2.5 w-1/2 rounded ${skeletonBgSoft}`} />
-                </div>
-              </div>
-            ))
-          ) : (
-            relaxationRecs.slice(0, 4).map((track) => (
-              <div
-                key={`relax-${track.id}`}
-                className={`p-3 rounded-2xl glass-panel space-y-2 transition-all hover:scale-[1.01] ${cardBorderHover}`}
-              >
-                <div
-                  onClick={() => playTrack(track, relaxationRecs)}
-                  className={`relative w-full aspect-video rounded-xl overflow-hidden border cursor-pointer ${
-                    isLight ? 'border-slate-900/10' : 'border-white/10'
-                  }`}
-                >
-                  <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
-                  <div className="absolute inset-0 bg-black/35 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
-                    <Play className="w-5 h-5 text-white fill-current" />
-                  </div>
-                </div>
-                <div>
-                  <p
-                    onClick={() => playTrack(track, relaxationRecs)}
-                    className={`text-xs font-bold truncate cursor-pointer ${titleText}`}
-                  >
-                    {track.title}
-                  </p>
-                  <button
-                    onClick={() => openChannelModal(track.artist)}
-                    className={`text-[11px] truncate hover:underline text-left block w-full ${mutedText}`}
-                  >
-                    {track.artist}
-                  </button>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
-      {/* SECTION 6: OUTROS */}
-      <div className={`space-y-4 pt-4 border-t ${isLight ? 'border-slate-900/10' : 'border-white/10'}`}>
-        <div className="flex items-center justify-between">
-          <h2 className={`text-xs font-bold uppercase tracking-widest flex items-center gap-2 ${titleText}`}>
-            <Radio className="w-4 h-4 text-purple-400" />
-            Outros
-          </h2>
-        </div>
-
-        <div className="space-y-3">
-          {!isHomeLoaded || outrosItems.length === 0 ? (
-            [1, 2, 3].map((i) => (
-              <div
-                key={`skeleton-outros-${i}`}
-                className="p-3.5 rounded-3xl glass-panel space-y-3 animate-pulse"
-              >
-                <div className={`w-full aspect-video rounded-2xl ${skeletonBg}`} />
-                <div className="space-y-2">
-                  <div className={`h-4 w-5/6 rounded ${skeletonBg}`} />
-                  <div className={`h-3 w-1/2 rounded ${skeletonBgSoft}`} />
-                </div>
-              </div>
-            ))
-          ) : (
-            outrosItems.map((track, idx) => (
-              <div
-                key={`outros-${track.id}-${idx}`}
-                className={`p-3.5 rounded-3xl glass-panel space-y-3 transition-all ${cardBorderHover}`}
-              >
-                <div
-                  onClick={() => playTrack(track, outrosItems)}
-                  className={`relative w-full aspect-video rounded-2xl overflow-hidden border cursor-pointer group shadow-lg ${
-                    isLight ? 'border-slate-900/10' : 'border-white/10'
-                  }`}
-                >
-                  <img
-                    src={track.highResThumbnail || track.thumbnail}
-                    alt={track.title}
-                    onError={(e) => {
-                      const img = e.currentTarget;
-                      if (img.src !== track.thumbnail) img.src = track.thumbnail;
-                    }}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                  />
-                  <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
-                    <div className={`p-4 rounded-full ${currentAccent.bgClass} text-white shadow-2xl`}>
-                      <Play className="w-6 h-6 fill-current ml-0.5" />
-                    </div>
-                  </div>
-
-                  <div className="absolute bottom-3 right-3 px-2.5 py-1 rounded-lg bg-black/75 backdrop-blur-md text-[10px] font-mono font-bold text-white border border-white/15">
-                    {track.durationFormatted}
-                  </div>
-                </div>
-
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <h3
-                      onClick={() => playTrack(track, outrosItems)}
-                      className={`text-sm font-bold line-clamp-2 cursor-pointer ${titleText}`}
-                    >
-                      {track.title}
-                    </h3>
-                    <div className="flex items-center gap-2 mt-1">
-                      <button
-                        onClick={() => openChannelModal(track.artist)}
-                        className={`text-xs hover:underline truncate ${mutedText}`}
-                      >
-                        {track.artist}
-                      </button>
-                      <span className={`text-[10px] ${mutedText}`}>·</span>
-                      <span className={`text-[10px] font-mono ${mutedText}`}>
-                        {(track.playsCount || 1000000).toLocaleString('pt-BR')} visualizações
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    onClick={() => toggleFavorite(track)}
-                    className={`min-w-[44px] min-h-[44px] rounded-2xl transition-colors shrink-0 flex items-center justify-center ${
-                      isFavorite(track.id)
-                        ? 'text-rose-500 bg-rose-500/15'
-                        : isLight
-                        ? 'text-slate-500 hover:text-slate-900 bg-slate-900/5'
-                        : 'text-zinc-400 hover:text-white bg-white/5'
-                    }`}
-                  >
-                    <Heart className={`w-4 h-4 ${isFavorite(track.id) ? 'fill-rose-500' : ''}`} />
-                  </button>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-
-        {/* Load More Button Trigger */}
-        <div className="pt-2 text-center">
-          <button
-            onClick={loadMoreOutros}
-            disabled={isLoadingMore}
-            className={`w-full py-3.5 rounded-2xl glass-panel font-bold text-xs flex items-center justify-center gap-2 transition-all ${secondaryText} ${cardBorderHover} ${
-              isLoadingMore ? 'opacity-50 cursor-wait' : 'active:scale-98'
-            }`}
-          >
-            {isLoadingMore ? (
-              <>
-                <Loader2 className={`w-4 h-4 animate-spin ${currentAccent.textClass}`} />
-                <span>Carregando mais sugestões...</span>
-              </>
-            ) : (
-              <>
-                <RefreshCw className={`w-4 h-4 ${currentAccent.textClass}`} />
-                <span>Carregar mais vídeos em "Outros"</span>
-              </>
+          <div className="space-y-3">
+            {fromChannelsTracks.map((track) =>
+              renderTrackCard(track, fromChannelsTracks, 'ch-list', true)
             )}
-          </button>
-        </div>
-      </div>
+          </div>
+        </section>
+      )}
 
-      {/* Modals */}
-      <AddToPlaylistModal
-        track={modalPlaylistTrack}
-        isOpen={!!modalPlaylistTrack}
-        onClose={() => setModalPlaylistTrack(null)}
-      />
-      <ShareModal
-        track={modalShareTrack}
-        isOpen={!!modalShareTrack}
-        onClose={() => setModalShareTrack(null)}
-      />
+      {/* VIEW: "Ao vivo" (real live streams only) */}
+      {selectedFilter === 'live' && (
+        <section className="space-y-3">
+          <h2 className={`text-xs font-bold uppercase tracking-widest flex items-center gap-2 ${titleText}`}>
+            <Radio className="w-4 h-4 text-rose-500" />
+            Ao vivo
+          </h2>
+          {isLoading && liveTracks.length === 0 ? (
+            <div className="space-y-3">
+              {[1, 2].map((i) => (
+                <div key={`sk-live-${i}`} className="p-2.5 rounded-3xl glass-panel space-y-2.5 animate-pulse">
+                  <div className={`w-full aspect-video rounded-2xl ${skeletonBg}`} />
+                  <div className={`h-3.5 w-3/4 rounded ${skeletonBg}`} />
+                </div>
+              ))}
+            </div>
+          ) : liveTracks.length > 0 ? (
+            <div className="space-y-3">
+              {liveTracks.map((track) =>
+                renderTrackCard(track, liveTracks, 'live-list', true)
+              )}
+            </div>
+          ) : (
+            <div className="text-center py-12 glass-panel rounded-3xl p-6 space-y-2">
+              <Radio className={`w-8 h-8 mx-auto ${mutedText}`} />
+              <p className={`text-sm font-semibold ${titleText}`}>Nenhuma transmissão ao vivo no momento</p>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* VIEW: "Todos" */}
+      {selectedFilter === 'all' && (
+        <>
+          {/* 1. Para você */}
+          <section className="space-y-3">
+            <h2 className={`text-xs font-bold uppercase tracking-widest flex items-center gap-2 ${titleText}`}>
+              <Sparkles className={`w-4 h-4 ${currentAccent.textClass}`} />
+              Para você
+            </h2>
+
+            <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-1">
+              {isLoading && forYouTracks.length === 0
+                ? [1, 2, 3].map((i) => (
+                    <div
+                      key={`sk-fy-${i}`}
+                      className="w-56 shrink-0 p-2.5 rounded-3xl glass-panel space-y-2.5 animate-pulse"
+                    >
+                      <div className={`w-full aspect-video rounded-2xl ${skeletonBg}`} />
+                      <div className="space-y-1.5">
+                        <div className={`h-3 w-4/5 rounded ${skeletonBg}`} />
+                        <div className={`h-2.5 w-3/5 rounded ${skeletonSoft}`} />
+                      </div>
+                    </div>
+                  ))
+                : forYouTracks.map((track) => renderTrackCard(track, forYouTracks, 'fy'))}
+            </div>
+          </section>
+
+          {/* 2. Dos seus canais (includes subscribed + similar channels) */}
+          {(isLoading || fromChannelsTracks.length > 0) && (
+            <section className="space-y-3">
+              <h2 className={`text-xs font-bold uppercase tracking-widest flex items-center gap-2 ${titleText}`}>
+                <Radio className={`w-4 h-4 ${currentAccent.textClass}`} />
+                Dos seus canais
+              </h2>
+
+              <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-1">
+                {isLoading && fromChannelsTracks.length === 0
+                  ? [1, 2, 3].map((i) => (
+                      <div
+                        key={`sk-ch-${i}`}
+                        className="w-56 shrink-0 p-2.5 rounded-3xl glass-panel space-y-2.5 animate-pulse"
+                      >
+                        <div className={`w-full aspect-video rounded-2xl ${skeletonBg}`} />
+                        <div className={`h-3 w-4/5 rounded ${skeletonBg}`} />
+                      </div>
+                    ))
+                  : fromChannelsTracks.map((track) =>
+                      renderTrackCard(track, fromChannelsTracks, 'ch')
+                    )}
+              </div>
+            </section>
+          )}
+
+          {/* 3. Varied Recommendation Categories (Sono e relaxamento, Psicologia, Curiosidades, Cortes de lives, Humor, etc.) */}
+          {categorySections.map((sec) => (
+            <section key={sec.key} className="space-y-3">
+              <h2 className={`text-xs font-bold uppercase tracking-widest ${titleText}`}>
+                {sec.title}
+              </h2>
+
+              <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-1">
+                {sec.videos.map((track) => renderTrackCard(track, sec.videos, sec.key))}
+              </div>
+            </section>
+          ))}
+
+          {/* Skeletons during initial empty load */}
+          {isLoading && categorySections.length === 0 && (
+            <div className="space-y-5">
+              {[1, 2].map((s) => (
+                <div key={`sk-sec-${s}`} className="space-y-3 animate-pulse">
+                  <div className={`h-3 w-32 rounded ${skeletonBg}`} />
+                  <div className="flex gap-3.5 overflow-hidden">
+                    {[1, 2].map((c) => (
+                      <div key={`sk-card-${s}-${c}`} className="w-56 shrink-0 p-2.5 rounded-3xl glass-panel space-y-2">
+                        <div className={`w-full aspect-video rounded-2xl ${skeletonBg}`} />
+                        <div className={`h-3 w-4/5 rounded ${skeletonBg}`} />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* 4. "Outros" — Title only + automatic continuous loading */}
+          <section className="space-y-3 pt-2">
+            <h2 className={`text-xs font-bold uppercase tracking-widest ${titleText}`}>
+              Outros
+            </h2>
+
+            <div className="space-y-3">
+              {outrosVideos.map((track) =>
+                renderTrackCard(track, outrosVideos, 'outros', true)
+              )}
+              {isLoadingMoreOutros && (
+                <div className="p-2.5 rounded-3xl glass-panel space-y-2.5 animate-pulse">
+                  <div className={`w-full aspect-video rounded-2xl ${skeletonBg}`} />
+                  <div className={`h-3.5 w-3/4 rounded ${skeletonBg}`} />
+                  <div className={`h-3 w-1/2 rounded ${skeletonSoft}`} />
+                </div>
+              )}
+            </div>
+
+            <div ref={sentinelRef} className="h-4 w-full" aria-hidden="true" />
+          </section>
+        </>
+      )}
     </div>
   );
 };

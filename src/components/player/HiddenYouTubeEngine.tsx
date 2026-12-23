@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import YouTube, { YouTubeProps } from 'react-youtube';
 import { useAudio } from '../../context/AudioContext';
 import {
   getIosNativePlayerHandler,
@@ -11,10 +10,63 @@ import { fetchNativeAudioStreamUrl } from '../../utils/youtube';
 
 const MAX_CONSECUTIVE_ERRORS = 2;
 
+declare global {
+  interface Window {
+    YT?: any;
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+let ytApiPromise: Promise<any> | null = null;
+
+function loadYouTubeIframeApi(): Promise<any> {
+  if (typeof window === 'undefined') return Promise.reject(new Error('No window'));
+  if (window.YT && typeof window.YT.Player === 'function') {
+    return Promise.resolve(window.YT);
+  }
+  if (ytApiPromise) return ytApiPromise;
+
+  ytApiPromise = new Promise((resolve, reject) => {
+    const existing = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      if (typeof existing === 'function') existing();
+      resolve(window.YT);
+    };
+
+    const existingScript = document.querySelector('script[src*="youtube.com/iframe_api"]');
+    if (!existingScript) {
+      const script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      script.onerror = () => {
+        ytApiPromise = null;
+        reject(new Error('Failed to load YouTube IFrame API'));
+      };
+      document.head.appendChild(script);
+    }
+
+    const poll = window.setInterval(() => {
+      if (window.YT && typeof window.YT.Player === 'function') {
+        window.clearInterval(poll);
+        resolve(window.YT);
+      }
+    }, 100);
+
+    window.setTimeout(() => {
+      window.clearInterval(poll);
+      if (!(window.YT && typeof window.YT.Player === 'function')) {
+        ytApiPromise = null;
+        reject(new Error('YouTube IFrame API timeout'));
+      }
+    }, 12000);
+  });
+
+  return ytApiPromise;
+}
+
 /**
  * Generates a real 2-second silent PCM WAV Blob URL so iOS Safari / WebKit
  * keeps an active AVAudioSession rather than discarding a 0-byte header.
- * Used only on the web YouTube iframe engine.
  */
 function createSilentWavBlobUrl(): string {
   const sampleRate = 8000;
@@ -57,6 +109,9 @@ export const HiddenYouTubeEngine: React.FC = () => {
     isMuted,
     playbackRate,
     setYtPlayerInstance,
+    playGestureHandlerRef,
+    isAutoplayMuted,
+    setIsAutoplayMuted,
     updateCurrentTimeFromPlayer,
     handlePlaybackEnded,
     togglePlayPause,
@@ -75,12 +130,17 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const [nativeUseIframeFallbackForId, setNativeUseIframeFallbackForId] = useState<string | null>(null);
   const waitingForIosBridge = isIosNative && !hasIosBridge && !iosBridgeTimedOut;
 
+  const ytMountRef = useRef<HTMLDivElement | null>(null);
+  const ytReadyRef = useRef<boolean>(false);
   const playerRef = useRef<any>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
   const timerRef = useRef<any>(null);
+  const kickTimersRef = useRef<number[]>([]);
   const silentAudioRef = useRef<HTMLAudioElement | null>(null);
   const silentUrlRef = useRef<string | null>(null);
   const lastLoadedTrackIdRef = useRef<string | null>(null);
+  const pendingTrackToLoadRef = useRef<{ videoId: string; autoplay: boolean } | null>(null);
   const loadTokenRef = useRef<number>(0);
   const consecutiveErrorsRef = useRef<number>(0);
   const iosTimeRef = useRef<number>(0);
@@ -88,19 +148,169 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const isPlayingRef = useRef<boolean>(isPlaying);
   const volumeRef = useRef<number>(volume);
   const isMutedRef = useRef<boolean>(isMuted);
+  const isAutoplayMutedRef = useRef<boolean>(isAutoplayMuted);
   const playbackRateRef = useRef<number>(playbackRate);
   const currentTrackIdRef = useRef<string | null>(currentTrack?.id || null);
   const lastTrackLoadAtRef = useRef<number>(0);
   const lastBackgroundTransitionAtRef = useRef<number>(0);
   const audioBridgeRef = useRef<any>(null);
   const nativeFallbackRef = useRef<string | null>(nativeUseIframeFallbackForId);
+  const callbacksRef = useRef<{
+    applyDesiredVolume: (target: any) => void;
+    clearKickTimers: () => void;
+    handleFatalTrackError: (source: string, err: unknown) => void;
+    handlePlaybackEnded: () => void;
+    scheduleAutoplayKick: (target: any) => void;
+    setYtPlayerInstance: (player: any) => void;
+    togglePlayPause: () => void;
+  }>({
+    applyDesiredVolume: () => {},
+    clearKickTimers: () => {},
+    handleFatalTrackError: () => {},
+    handlePlaybackEnded: () => {},
+    scheduleAutoplayKick: () => {},
+    setYtPlayerInstance: () => {},
+    togglePlayPause: () => {},
+  });
 
   isPlayingRef.current = isPlaying;
   volumeRef.current = volume;
   isMutedRef.current = isMuted;
+  isAutoplayMutedRef.current = isAutoplayMuted;
   playbackRateRef.current = playbackRate;
   currentTrackIdRef.current = currentTrack?.id || null;
   nativeFallbackRef.current = nativeUseIframeFallbackForId;
+
+  const clearKickTimers = useCallback(() => {
+    kickTimersRef.current.forEach((id) => window.clearTimeout(id));
+    kickTimersRef.current = [];
+  }, []);
+
+  // Ensure silent keep-alive audio element exists early on Web
+  const ensureSilentAudio = useCallback(() => {
+    if (isNative || typeof document === 'undefined') return null;
+    if (!silentAudioRef.current) {
+      const url = createSilentWavBlobUrl();
+      silentUrlRef.current = url;
+      const audio = document.createElement('audio');
+      audio.src = url;
+      audio.loop = true;
+      audio.volume = 0.01;
+      audio.setAttribute('playsinline', '');
+      audio.setAttribute('webkit-playsinline', '');
+      silentAudioRef.current = audio;
+    }
+    return silentAudioRef.current;
+  }, [isNative]);
+
+  // Synchronously unlock browser audio session inside the user's tap gesture
+  const unlockAudioInGesture = useCallback(() => {
+    if (isNative) return;
+    const silent = ensureSilentAudio();
+    if (silent) {
+      silent.play().catch(() => {});
+    }
+    try {
+      const AudioCtx =
+        window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        if (!audioCtxRef.current) {
+          audioCtxRef.current = new AudioCtx();
+        }
+        if (audioCtxRef.current.state === 'suspended') {
+          audioCtxRef.current.resume().catch(() => {});
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [ensureSilentAudio, isNative]);
+
+  const applyDesiredVolume = useCallback((target: any) => {
+    if (!target) return;
+    try {
+      if (isMutedRef.current) {
+        target.mute?.();
+      } else {
+        target.unMute?.();
+        target.setVolume?.(volumeRef.current > 0 ? volumeRef.current : 85);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Guaranteed unmuted start loop: retries unMute() + setVolume() + playVideo()
+  // until the video actually enters PLAYING (1) or BUFFERING (3), never muting.
+  const scheduleAutoplayKick = useCallback(
+    (target: any) => {
+      clearKickTimers();
+      if (!target || hasIosBridge) return;
+
+      const isAlreadyActive = () => {
+        try {
+          const st = typeof target.getPlayerState === 'function' ? target.getPlayerState() : -1;
+          return st === 1 || st === 3; // PLAYING or BUFFERING
+        } catch {
+          return false;
+        }
+      };
+
+      const attemptUnmuted = () => {
+        if (!isPlayingRef.current || !currentTrackIdRef.current) return;
+        if (isAlreadyActive()) {
+          if (isAutoplayMutedRef.current && !isMutedRef.current) {
+            try {
+              target.unMute?.();
+              target.setVolume?.(volumeRef.current > 0 ? volumeRef.current : 85);
+              setIsAutoplayMuted(false);
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+        try {
+          applyDesiredVolume(target);
+          target.playVideo?.();
+        } catch {
+          // ignore
+        }
+      };
+
+      kickTimersRef.current = [
+        window.setTimeout(attemptUnmuted, 100),
+        window.setTimeout(attemptUnmuted, 280),
+        window.setTimeout(attemptUnmuted, 550),
+        window.setTimeout(attemptUnmuted, 950),
+        window.setTimeout(attemptUnmuted, 1500),
+      ];
+    },
+    [applyDesiredVolume, clearKickTimers, hasIosBridge, setIsAutoplayMuted]
+  );
+
+  // Auto-unmute on very next interaction if browser forced muted autoplay
+  useEffect(() => {
+    if (!isAutoplayMuted) return;
+    const handleUnlock = () => {
+      const target = playerRef.current;
+      if (!target) return;
+      try {
+        target.unMute?.();
+        target.setVolume?.(volumeRef.current > 0 ? volumeRef.current : 85);
+        if (isPlayingRef.current) target.playVideo?.();
+      } catch {
+        // ignore
+      }
+      setIsAutoplayMuted(false);
+    };
+    window.addEventListener('pointerdown', handleUnlock, { once: true, capture: true });
+    window.addEventListener('touchstart', handleUnlock, { once: true, capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleUnlock, { capture: true } as EventListenerOptions);
+      window.removeEventListener('touchstart', handleUnlock, { capture: true } as EventListenerOptions);
+    };
+  }, [isAutoplayMuted, setIsAutoplayMuted]);
 
   const handleFatalTrackError = useCallback(
     (source: string, err: unknown) => {
@@ -182,6 +392,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
       },
       playVideo: () => send({ cmd: 'play' }),
       pauseVideo: () => send({ cmd: 'pause' }),
+      stopVideo: () => send({ cmd: 'pause' }),
       seekTo: (seconds: number) => {
         if (isFinite(seconds)) {
           iosTimeRef.current = Math.max(0, seconds);
@@ -350,6 +561,13 @@ export const HiddenYouTubeEngine: React.FC = () => {
       pauseVideo: () => {
         audioRef.current?.pause();
       },
+      stopVideo: () => {
+        if (audioRef.current) {
+          audioRef.current.pause();
+          audioRef.current.removeAttribute('src');
+          audioRef.current.load();
+        }
+      },
       seekTo: (seconds: number) => {
         const el = audioRef.current;
         if (el && isFinite(seconds)) {
@@ -436,45 +654,291 @@ export const HiddenYouTubeEngine: React.FC = () => {
     handleFatalTrackError,
   ]);
 
+  // Keep latest callbacks accessible inside the single persistent YT.Player instance
+  // so changing currentTrack / queue / play state NEVER destroys or recreates the iframe!
+  callbacksRef.current = {
+    applyDesiredVolume,
+    clearKickTimers,
+    handleFatalTrackError,
+    handlePlaybackEnded,
+    scheduleAutoplayKick,
+    setYtPlayerInstance,
+    togglePlayPause,
+  };
+
   // ------------------------------------------------------------------
-  // 3. Silent WAV keep-alive ONLY on Web (native iOS/Android keep AVAudioSession active)
+  // 3. Single Persistent Web YouTube IFrame API Instance (NEVER unmounted or recreated!)
+  // ------------------------------------------------------------------
+  const shouldMountWebIframe = !hasIosBridge && !waitingForIosBridge && !isNative;
+  const shouldMountNativeFallbackIframe =
+    !hasIosBridge &&
+    !waitingForIosBridge &&
+    isNative &&
+    Boolean(currentTrack?.id) &&
+    nativeUseIframeFallbackForId === currentTrack?.id;
+  const activeWebIframeMount = shouldMountWebIframe || shouldMountNativeFallbackIframe;
+
+  useEffect(() => {
+    if (!activeWebIframeMount) return;
+    if (ytReadyRef.current && playerRef.current) return;
+
+    let cancelled = false;
+    const hostEl = ytMountRef.current;
+    if (!hostEl) return;
+
+    const targetDiv = document.createElement('div');
+    targetDiv.style.width = '100%';
+    targetDiv.style.height = '100%';
+    hostEl.innerHTML = '';
+    hostEl.appendChild(targetDiv);
+
+    loadYouTubeIframeApi()
+      .then((YT) => {
+        if (cancelled) return;
+        const player = new YT.Player(targetDiv, {
+          width: '100%',
+          height: '100%',
+          host: isNative ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com',
+          playerVars: {
+            autoplay: 1,
+            controls: 1,
+            disablekb: 0,
+            fs: 1,
+            modestbranding: 1,
+            rel: 0,
+            iv_load_policy: 3,
+            playsinline: 1,
+            enablejsapi: 1,
+            ...(typeof window !== 'undefined' && /^https?:\/\//.test(window.location.origin)
+              ? { origin: window.location.origin }
+              : {}),
+          },
+          events: {
+            onReady: (event: any) => {
+              if (cancelled) return;
+              const target = event.target;
+              ytReadyRef.current = true;
+              playerRef.current = target;
+              callbacksRef.current.setYtPlayerInstance(target);
+
+              try {
+                const iframe = target.getIframe?.();
+                if (iframe) {
+                  iframe.setAttribute(
+                    'allow',
+                    'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share'
+                  );
+                  iframe.setAttribute('playsinline', '1');
+                  iframe.setAttribute('webkit-playsinline', '1');
+                  iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+                }
+              } catch {
+                // ignore
+              }
+
+              callbacksRef.current.applyDesiredVolume(target);
+              try {
+                target.setPlaybackRate?.(playbackRateRef.current || 1);
+              } catch {
+                // ignore
+              }
+
+              // If user already tapped a track while API was booting, load & play IMMEDIATELY!
+              const pending = pendingTrackToLoadRef.current;
+              const desiredId = pending?.videoId || (isPlayingRef.current ? currentTrackIdRef.current : null);
+              pendingTrackToLoadRef.current = null;
+              if (desiredId) {
+                lastLoadedTrackIdRef.current = desiredId;
+                lastTrackLoadAtRef.current = Date.now();
+                try {
+                  callbacksRef.current.applyDesiredVolume(target);
+                  target.loadVideoById?.({ videoId: desiredId, startSeconds: 0 });
+                  target.playVideo?.();
+                  callbacksRef.current.scheduleAutoplayKick(target);
+                } catch {
+                  // ignore
+                }
+              }
+            },
+            onStateChange: (event: any) => {
+              if (cancelled) return;
+              const st = event.data;
+              if (st === 1) {
+                // PLAYING
+                consecutiveErrorsRef.current = 0;
+                callbacksRef.current.clearKickTimers();
+                if (!isPlayingRef.current && Date.now() - lastTrackLoadAtRef.current > 800) {
+                  callbacksRef.current.togglePlayPause();
+                }
+              } else if (st === 3) {
+                // BUFFERING — active loading toward playback
+                consecutiveErrorsRef.current = 0;
+              } else if (st === 2) {
+                // PAUSED
+                const recentlyBackgrounded = Date.now() - lastBackgroundTransitionAtRef.current < 1200;
+                const justLoaded = Date.now() - lastTrackLoadAtRef.current < 2200;
+                if ((recentlyBackgrounded || justLoaded) && isPlayingRef.current) {
+                  try {
+                    callbacksRef.current.applyDesiredVolume(event.target);
+                    event.target.playVideo?.();
+                  } catch {
+                    // ignore
+                  }
+                  return;
+                }
+                if (isPlayingRef.current && document.visibilityState === 'visible') {
+                  callbacksRef.current.togglePlayPause();
+                }
+              } else if (st === 0) {
+                // ENDED
+                consecutiveErrorsRef.current = 0;
+                callbacksRef.current.clearKickTimers();
+                callbacksRef.current.handlePlaybackEnded();
+              } else if ((st === 5 || st === -1) && isPlayingRef.current && currentTrackIdRef.current) {
+                // CUED or UNSTARTED — kick directly into playing with sound!
+                try {
+                  callbacksRef.current.applyDesiredVolume(event.target);
+                  event.target.playVideo?.();
+                } catch {
+                  // ignore
+                }
+              }
+            },
+            onError: (err: any) => {
+              if (cancelled) return;
+              callbacksRef.current.clearKickTimers();
+              callbacksRef.current.handleFatalTrackError(`youtube-iframe:${err?.data}`, err);
+            },
+          },
+        });
+        playerRef.current = player;
+      })
+      .catch((err) => {
+        console.warn('YouTube IFrame API init warning:', err);
+      });
+
+    return () => {
+      cancelled = true;
+      ytReadyRef.current = false;
+      callbacksRef.current.clearKickTimers();
+      try {
+        playerRef.current?.destroy?.();
+      } catch {
+        // ignore
+      }
+      if (hostEl) hostEl.innerHTML = '';
+    };
+  }, [activeWebIframeMount, isNative]);
+
+  // ------------------------------------------------------------------
+  // 4. Synchronous User-Gesture Handler (runs inside tap on ANY video card!)
+  // ------------------------------------------------------------------
+  useEffect(() => {
+    playGestureHandlerRef.current = (videoId: string, isSameTrack: boolean) => {
+      if (!videoId) return false;
+      unlockAudioInGesture();
+      setIsAutoplayMuted(false);
+
+      if (hasIosBridge) {
+        if (isSameTrack) {
+          sendIosNativePlayerCommand({ cmd: 'play' });
+        } else {
+          lastLoadedTrackIdRef.current = videoId;
+          lastTrackLoadAtRef.current = Date.now();
+          iosTimeRef.current = 0;
+          iosDurationRef.current = 0;
+          sendIosNativePlayerCommand({ cmd: 'load', videoId });
+          sendIosNativePlayerCommand({ cmd: 'play' });
+        }
+        return true;
+      }
+
+      if (isNative && nativeFallbackRef.current !== videoId) {
+        if (isSameTrack && audioRef.current?.src) {
+          audioRef.current.play().catch(() => {});
+          return true;
+        }
+        void loadNativeAudioForTrack(videoId);
+        return true;
+      }
+
+      const target = playerRef.current;
+      if (ytReadyRef.current && target && typeof target.loadVideoById === 'function') {
+        applyDesiredVolume(target);
+        if (isSameTrack) {
+          try {
+            target.playVideo?.();
+            scheduleAutoplayKick(target);
+          } catch {
+            // ignore
+          }
+          return true;
+        }
+
+        lastLoadedTrackIdRef.current = videoId;
+        lastTrackLoadAtRef.current = Date.now();
+        pendingTrackToLoadRef.current = null;
+        try {
+          target.loadVideoById({ videoId, startSeconds: 0 });
+          target.playVideo?.();
+          scheduleAutoplayKick(target);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      // API still booting on very first second after opening app — queue for onReady!
+      pendingTrackToLoadRef.current = { videoId, autoplay: true };
+      lastLoadedTrackIdRef.current = videoId;
+      lastTrackLoadAtRef.current = Date.now();
+      return true;
+    };
+
+    return () => {
+      playGestureHandlerRef.current = null;
+    };
+  }, [
+    applyDesiredVolume,
+    hasIosBridge,
+    isNative,
+    loadNativeAudioForTrack,
+    playGestureHandlerRef,
+    scheduleAutoplayKick,
+    setIsAutoplayMuted,
+    unlockAudioInGesture,
+  ]);
+
+  // ------------------------------------------------------------------
+  // 5. Silent WAV keep-alive ONLY on Web
   // ------------------------------------------------------------------
   useEffect(() => {
     if (isNative) return;
-    if (!silentAudioRef.current) {
-      const url = createSilentWavBlobUrl();
-      silentUrlRef.current = url;
-      const audio = document.createElement('audio');
-      audio.src = url;
-      audio.loop = true;
-      audio.volume = 0.01;
-      audio.setAttribute('playsinline', '');
-      audio.setAttribute('webkit-playsinline', '');
-      silentAudioRef.current = audio;
-    }
+    const silent = ensureSilentAudio();
+    if (!silent) return;
 
     if (isPlaying) {
-      silentAudioRef.current.play().catch(() => {});
-    } else if (silentAudioRef.current) {
-      silentAudioRef.current.pause();
+      silent.play().catch(() => {});
+    } else {
+      silent.pause();
     }
-  }, [isNative, isPlaying]);
+  }, [ensureSilentAudio, isNative, isPlaying]);
 
   useEffect(() => {
     return () => {
+      clearKickTimers();
       if (silentAudioRef.current) silentAudioRef.current.pause();
       if (silentUrlRef.current) URL.revokeObjectURL(silentUrlRef.current);
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+      }
     };
-  }, []);
+  }, [clearKickTimers]);
 
   // Keep playing when backgrounded / screen locked
   useEffect(() => {
     const resumeIfPlaying = () => {
-      if (document.visibilityState !== 'visible') {
-        lastBackgroundTransitionAtRef.current = Date.now();
-      } else {
-        lastBackgroundTransitionAtRef.current = Date.now();
-      }
+      lastBackgroundTransitionAtRef.current = Date.now();
       if (!isPlayingRef.current) return;
       if (!isNative && silentAudioRef.current) {
         silentAudioRef.current.play().catch(() => {});
@@ -508,9 +972,11 @@ export const HiddenYouTubeEngine: React.FC = () => {
     };
   }, [isNative, hasIosBridge]);
 
-  // Sync track changes
+  // Sync track changes (fallback path when not already loaded synchronously by gesture handler)
   useEffect(() => {
     if (!currentTrack) {
+      clearKickTimers();
+      pendingTrackToLoadRef.current = null;
       lastLoadedTrackIdRef.current = null;
       if (hasIosBridge) {
         sendIosNativePlayerCommand({ cmd: 'pause' });
@@ -523,42 +989,57 @@ export const HiddenYouTubeEngine: React.FC = () => {
       return;
     }
 
+    if (lastLoadedTrackIdRef.current === currentTrack.id) {
+      return; // Already loaded synchronously inside the tap gesture!
+    }
+
     if (hasIosBridge) {
-      if (lastLoadedTrackIdRef.current !== currentTrack.id) {
-        lastLoadedTrackIdRef.current = currentTrack.id;
-        lastTrackLoadAtRef.current = Date.now();
-        iosTimeRef.current = 0;
-        iosDurationRef.current = currentTrack.duration || 0;
-        sendIosNativePlayerCommand({ cmd: 'load', videoId: currentTrack.id });
-      }
+      lastLoadedTrackIdRef.current = currentTrack.id;
+      lastTrackLoadAtRef.current = Date.now();
+      iosTimeRef.current = 0;
+      iosDurationRef.current = currentTrack.duration || 0;
+      sendIosNativePlayerCommand({ cmd: 'load', videoId: currentTrack.id });
+      if (isPlayingRef.current) sendIosNativePlayerCommand({ cmd: 'play' });
       return;
     }
 
     if (waitingForIosBridge) return;
 
     if (isNative) {
-      if (lastLoadedTrackIdRef.current !== currentTrack.id) {
-        loadNativeAudioForTrack(currentTrack.id);
-      }
+      void loadNativeAudioForTrack(currentTrack.id);
       return;
     }
 
-    if (!playerRef.current) return;
-    if (lastLoadedTrackIdRef.current !== currentTrack.id) {
-      lastLoadedTrackIdRef.current = currentTrack.id;
-      lastTrackLoadAtRef.current = Date.now();
-      try {
-        if (typeof playerRef.current.loadVideoById === 'function') {
-          playerRef.current.loadVideoById(currentTrack.id);
-          if (isPlayingRef.current && typeof playerRef.current.playVideo === 'function') {
-            playerRef.current.playVideo();
-          }
-        }
-      } catch (e) {
-        console.warn('Error auto-playing video on track change:', e);
-      }
+    const target = playerRef.current;
+    if (!ytReadyRef.current || !target) {
+      pendingTrackToLoadRef.current = { videoId: currentTrack.id, autoplay: isPlayingRef.current };
+      return;
     }
-  }, [currentTrack?.id, isNative, hasIosBridge, waitingForIosBridge, loadNativeAudioForTrack]);
+
+    lastLoadedTrackIdRef.current = currentTrack.id;
+    lastTrackLoadAtRef.current = Date.now();
+    try {
+      applyDesiredVolume(target);
+      if (typeof target.loadVideoById === 'function') {
+        target.loadVideoById({ videoId: currentTrack.id, startSeconds: 0 });
+        if (isPlayingRef.current) {
+          target.playVideo?.();
+          scheduleAutoplayKick(target);
+        }
+      }
+    } catch (e) {
+      console.warn('Error auto-playing video on track change:', e);
+    }
+  }, [
+    currentTrack?.id,
+    isNative,
+    hasIosBridge,
+    waitingForIosBridge,
+    applyDesiredVolume,
+    clearKickTimers,
+    loadNativeAudioForTrack,
+    scheduleAutoplayKick,
+  ]);
 
   // Sync play/pause
   useEffect(() => {
@@ -575,21 +1056,33 @@ export const HiddenYouTubeEngine: React.FC = () => {
       }
       return;
     }
-    if (!playerRef.current) return;
+    if (!ytReadyRef.current || !playerRef.current) return;
     try {
       if (isPlaying) {
-        playerRef.current.playVideo();
+        if (!currentTrackIdRef.current) return;
+        applyDesiredVolume(playerRef.current);
+        playerRef.current.playVideo?.();
       } else {
-        playerRef.current.pauseVideo();
+        clearKickTimers();
+        playerRef.current.pauseVideo?.();
       }
     } catch {
       // loading
     }
-  }, [isPlaying, isNative, hasIosBridge, waitingForIosBridge, nativeUseIframeFallbackForId, currentTrack?.id]);
+  }, [
+    isPlaying,
+    isNative,
+    hasIosBridge,
+    waitingForIosBridge,
+    nativeUseIframeFallbackForId,
+    currentTrack?.id,
+    applyDesiredVolume,
+    clearKickTimers,
+  ]);
 
   // Progress timer for Web iframe
   useEffect(() => {
-    if (hasIosBridge) return; // Swift emits live time updates
+    if (hasIosBridge) return;
     if (isPlaying) {
       timerRef.current = setInterval(() => {
         if (playerRef.current && typeof playerRef.current.getCurrentTime === 'function') {
@@ -611,99 +1104,9 @@ export const HiddenYouTubeEngine: React.FC = () => {
     };
   }, [isPlaying, hasIosBridge, updateCurrentTimeFromPlayer]);
 
-  const onPlayerReady: YouTubeProps['onReady'] = (event) => {
-    playerRef.current = event.target;
-    setYtPlayerInstance(event.target);
-    try {
-      const iframe = event.target.getIframe?.();
-      if (iframe) {
-        iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-      }
-    } catch {
-      // ignore
-    }
-    try {
-      if (isMutedRef.current) {
-        event.target.mute?.();
-      } else {
-        event.target.unMute?.();
-        event.target.setVolume?.(volumeRef.current);
-      }
-    } catch {
-      // ignore
-    }
-    if (isPlayingRef.current) {
-      try {
-        event.target.playVideo();
-      } catch {
-        // ignore
-      }
-    }
-  };
-
-  const onPlayerStateChange: YouTubeProps['onStateChange'] = (event) => {
-    if (event.data === 1) {
-      consecutiveErrorsRef.current = 0;
-      if (!isPlayingRef.current && Date.now() - lastTrackLoadAtRef.current > 800) {
-        togglePlayPause();
-      }
-    } else if (event.data === 2) {
-      const recentlyBackgrounded = Date.now() - lastBackgroundTransitionAtRef.current < 1200;
-      if (recentlyBackgrounded && isPlayingRef.current) {
-        try {
-          event.target.playVideo?.();
-        } catch {
-          // ignore
-        }
-        return;
-      }
-      if (
-        isPlayingRef.current &&
-        document.visibilityState === 'visible' &&
-        Date.now() - lastTrackLoadAtRef.current > 1500
-      ) {
-        togglePlayPause();
-      }
-    } else if (event.data === 0) {
-      consecutiveErrorsRef.current = 0;
-      handlePlaybackEnded();
-    } else if (isPlayingRef.current && event.data === 5) {
-      try {
-        if (typeof event.target.playVideo === 'function') {
-          event.target.playVideo();
-        }
-      } catch {
-        // ignore
-      }
-    }
-  };
-
-  const isWebVideoVisible = Boolean(videoSlotRect?.visible && !hasIosBridge && !waitingForIosBridge);
-
-  const shouldRenderWebIframe =
-    currentTrack &&
-    !hasIosBridge &&
-    !waitingForIosBridge &&
-    (!isNative || nativeUseIframeFallbackForId === currentTrack.id);
-
-  const opts: YouTubeProps['opts'] = {
-    height: '100%',
-    width: '100%',
-    host: isNative ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com',
-    playerVars: {
-      autoplay: 1,
-      controls: 1,
-      disablekb: 0,
-      fs: 1,
-      modestbranding: 1,
-      rel: 0,
-      iv_load_policy: 3,
-      playsinline: 1,
-      ...(typeof window !== 'undefined' && /^https?:\/\//.test(window.location.origin)
-        ? { origin: window.location.origin }
-        : {}),
-    },
-  };
+  const isWebVideoVisible = Boolean(
+    currentTrack && videoSlotRect?.visible && !hasIosBridge && !waitingForIosBridge
+  );
 
   return (
     <>
@@ -717,12 +1120,14 @@ export const HiddenYouTubeEngine: React.FC = () => {
         />
       )}
 
-      {shouldRenderWebIframe && (
+      {/* Single persistent YouTube player shell kept alive at real dimensions so browsers never throttle autoplay */}
+      {activeWebIframeMount && (
         <div
+          ref={ytMountRef}
           className={
             isWebVideoVisible
               ? 'oblivion-yt-wrapper fixed z-[55] overflow-hidden bg-black'
-              : 'oblivion-yt-wrapper fixed bottom-0 right-0 pointer-events-none opacity-[0.001] z-[-1] w-[2px] h-[2px] overflow-hidden'
+              : 'oblivion-yt-wrapper fixed bottom-0 right-0 pointer-events-none opacity-[0.001] z-[-1] w-[320px] h-[180px] overflow-hidden'
           }
           style={
             isWebVideoVisible && videoSlotRect
@@ -731,26 +1136,13 @@ export const HiddenYouTubeEngine: React.FC = () => {
                   left: `${videoSlotRect.left}px`,
                   width: `${videoSlotRect.width}px`,
                   height: `${videoSlotRect.height}px`,
-                  borderRadius: `${videoSlotRect.radius ?? 23}px`,
+                  borderRadius: `${videoSlotRect.radius ?? 24}px`,
+                  clipPath: videoSlotRect.clipPath || undefined,
                 }
               : undefined
           }
           aria-hidden={!isWebVideoVisible}
-        >
-          <YouTube
-            videoId={currentTrack!.id}
-            opts={opts}
-            onReady={onPlayerReady}
-            onStateChange={onPlayerStateChange}
-            onEnd={() => {
-              consecutiveErrorsRef.current = 0;
-              handlePlaybackEnded();
-            }}
-            onError={(err) => {
-              handleFatalTrackError(`youtube-iframe:${err?.data}`, err);
-            }}
-          />
-        </div>
+        />
       )}
     </>
   );

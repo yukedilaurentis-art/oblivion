@@ -1,6 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useAudio } from '../../context/AudioContext';
 import { Playlist } from '../../types/player';
+import { processProfileImage } from '../../utils/imageUpload';
+import { FixedScreenHeader } from '../navigation/FixedScreenHeader';
 import {
   Heart,
   ListMusic,
@@ -15,9 +18,14 @@ import {
   ChevronRight,
   Radio,
   UserCheck,
+  ImagePlus,
 } from 'lucide-react';
 
-export const LibraryScreen: React.FC = () => {
+interface LibraryScreenProps {
+  isActive?: boolean;
+}
+
+export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true }) => {
   const {
     favorites,
     playlists,
@@ -25,8 +33,8 @@ export const LibraryScreen: React.FC = () => {
     playTrack,
     toggleFavorite,
     createPlaylist,
+    updatePlaylist,
     deletePlaylist,
-    renamePlaylist,
     removeTrackFromPlaylist,
     clearHistory,
     currentAccent,
@@ -53,43 +61,90 @@ export const LibraryScreen: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'favorites' | 'playlists' | 'channels' | 'history'>('favorites');
   const [selectedPlaylist, setSelectedPlaylist] = useState<Playlist | null>(null);
   const [playlistSearch, setPlaylistSearch] = useState<string>('');
+  const liveSelectedPlaylist = selectedPlaylist
+    ? playlists.find((p) => p.id === selectedPlaylist.id) || selectedPlaylist
+    : null;
 
   // New Playlist Modal state
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newGradient, setNewGradient] = useState('from-violet-600 to-indigo-950');
+  const [newCoverImage, setNewCoverImage] = useState('');
+  const [coverError, setCoverError] = useState('');
+  const [processingCover, setProcessingCover] = useState(false);
+  const createCoverInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Rename modal state
+  // Edit/Rename modal state
   const [renameModalPl, setRenameModalPl] = useState<Playlist | null>(null);
   const [renameTitleInput, setRenameTitleInput] = useState('');
+  const [editDescInput, setEditDescInput] = useState('');
+  const [editGradientInput, setEditGradientInput] = useState('from-violet-600 to-indigo-950');
+  const [editCoverImage, setEditCoverImage] = useState('');
+  const [editCoverError, setEditCoverError] = useState('');
+  const editCoverInputRef = useRef<HTMLInputElement | null>(null);
 
   const gradients = [
-    { label: 'Oblivion Violet', value: 'from-violet-600 to-indigo-950' },
-    { label: 'Emerald Glass', value: 'from-emerald-600 to-teal-950' },
-    { label: 'Crimson Night', value: 'from-rose-600 to-pink-950' },
-    { label: 'Amber Solar', value: 'from-amber-600 to-orange-950' },
-    { label: 'Liquid Cyan', value: 'from-cyan-600 to-blue-950' },
+    { label: 'Violet', value: 'from-violet-600 to-indigo-950' },
+    { label: 'Emerald', value: 'from-emerald-600 to-teal-950' },
+    { label: 'Crimson', value: 'from-rose-600 to-pink-950' },
+    { label: 'Amber', value: 'from-amber-600 to-orange-950' },
+    { label: 'Cyan', value: 'from-cyan-600 to-blue-950' },
   ];
+
+  const handlePickCover = async (
+    file: File | undefined,
+    target: 'create' | 'edit'
+  ) => {
+    if (!file) return;
+    if (target === 'create') setCoverError('');
+    else setEditCoverError('');
+    setProcessingCover(true);
+    try {
+      const processed = await processProfileImage(file, 'avatar');
+      if (target === 'create') {
+        setNewCoverImage(processed.dataUrl);
+      } else {
+        setEditCoverImage(processed.dataUrl);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao processar imagem.';
+      if (target === 'create') setCoverError(msg);
+      else setEditCoverError(msg);
+    } finally {
+      setProcessingCover(false);
+    }
+  };
 
   const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
-    createPlaylist(newTitle.trim(), newDesc.trim(), newGradient);
+    createPlaylist(newTitle.trim(), newDesc.trim(), newGradient, newCoverImage);
     setNewTitle('');
     setNewDesc('');
+    setNewCoverImage('');
+    setCoverError('');
     setIsCreateModalOpen(false);
   };
 
   const handleRenameSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (renameModalPl && renameTitleInput.trim()) {
-      renamePlaylist(renameModalPl.id, renameTitleInput.trim());
+      const updates = {
+        title: renameTitleInput.trim(),
+        description: editDescInput.trim(),
+        coverGradient: editGradientInput,
+        coverImage: editCoverImage,
+      };
+      updatePlaylist(renameModalPl.id, updates);
       if (selectedPlaylist?.id === renameModalPl.id) {
-        setSelectedPlaylist({ ...selectedPlaylist, title: renameTitleInput.trim() });
+        setSelectedPlaylist({ ...selectedPlaylist, ...updates });
       }
       setRenameModalPl(null);
       setRenameTitleInput('');
+      setEditDescInput('');
+      setEditCoverImage('');
+      setEditCoverError('');
     }
   };
 
@@ -113,21 +168,21 @@ export const LibraryScreen: React.FC = () => {
   };
 
   return (
-    <div className="pb-36 pt-[calc(1.25rem+env(safe-area-inset-top))] px-4 max-w-lg mx-auto space-y-6 animate-fade-in select-none">
-      {/* Title Header */}
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h1 className={`text-2xl font-black tracking-tight ${titleText}`}>Sua Biblioteca</h1>
-        </div>
-
-        <button
-          onClick={() => setIsCreateModalOpen(true)}
-          className={`min-h-[44px] px-3.5 py-2 rounded-2xl font-bold text-xs text-white whitespace-nowrap ${currentAccent.bgClass} flex items-center gap-1.5 shadow-md transition-transform active:scale-95 shrink-0`}
-        >
-          <Plus className="w-4 h-4" />
-          <span>Nova Playlist</span>
-        </button>
-      </div>
+    <div className="pb-36 pt-[calc(5.25rem+env(safe-area-inset-top))] px-4 max-w-lg mx-auto space-y-6 select-none">
+      <FixedScreenHeader
+        title="Sua Biblioteca"
+        isLight={isLight}
+        isActive={isActive}
+        right={
+          <button
+            onClick={() => setIsCreateModalOpen(true)}
+            className={`min-h-[44px] px-3.5 py-2 rounded-2xl font-bold text-xs text-white whitespace-nowrap ${currentAccent.bgClass} flex items-center gap-1.5 shadow-md transition-transform active:scale-95 shrink-0`}
+          >
+            <Plus className="w-4 h-4" />
+            <span>Nova Playlist</span>
+          </button>
+        }
+      />
 
       {/* Tabs */}
       <div className="flex glass-panel p-1 rounded-2xl overflow-x-auto no-scrollbar">
@@ -216,11 +271,8 @@ export const LibraryScreen: React.FC = () => {
 
           {favorites.length === 0 ? (
             <div className="text-center py-16 glass-panel rounded-3xl p-6 space-y-3">
-              <Heart className={`w-12 h-12 mx-auto ${mutedText}`} />
-              <p className={`text-sm font-semibold ${titleText}`}>Nenhuma faixa favorita salva</p>
-              <p className={`text-xs max-w-xs mx-auto ${mutedText}`}>
-                Toque no ícone de coração em qualquer faixa para salvá-la aqui para acesso rápido.
-              </p>
+              <Heart className={`w-10 h-10 mx-auto ${mutedText}`} />
+              <p className={`text-sm font-semibold ${titleText}`}>Nenhuma faixa favorita</p>
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -238,7 +290,7 @@ export const LibraryScreen: React.FC = () => {
                         isLight ? 'border-slate-900/10' : 'border-white/10'
                       }`}
                     >
-                      <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
+                      <img src={track.thumbnail} alt={track.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                       <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                         <Play className="w-4 h-4 text-white fill-current ml-0.5" />
                       </div>
@@ -251,7 +303,11 @@ export const LibraryScreen: React.FC = () => {
                   </div>
 
                   <button
-                    onClick={() => toggleFavorite(track)}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleFavorite(track);
+                    }}
                     className="min-w-[44px] min-h-[44px] rounded-xl text-rose-500 hover:bg-rose-500/10 transition-colors flex items-center justify-center shrink-0"
                   >
                     <Heart className="w-5 h-5 fill-rose-500" />
@@ -275,9 +331,13 @@ export const LibraryScreen: React.FC = () => {
               >
                 <div className="flex items-center gap-3.5 min-w-0 flex-1">
                   <div
-                    className={`w-14 h-14 rounded-2xl bg-gradient-to-br ${pl.coverGradient} flex items-center justify-center text-white shadow-lg shrink-0 border border-white/15`}
+                    className={`w-14 h-14 rounded-2xl bg-gradient-to-br ${pl.coverGradient} flex items-center justify-center text-white shadow-lg shrink-0 border border-white/15 overflow-hidden`}
                   >
-                    <ListMusic className="w-7 h-7" />
+                    {pl.coverImage ? (
+                      <img src={pl.coverImage} alt={pl.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                    ) : (
+                      <ListMusic className="w-7 h-7" />
+                    )}
                   </div>
 
                   <div className="min-w-0 flex-1">
@@ -310,7 +370,7 @@ export const LibraryScreen: React.FC = () => {
       )}
 
       {/* SELECTED PLAYLIST DETAIL VIEW */}
-      {selectedPlaylist && (
+      {liveSelectedPlaylist && (
         <div className="space-y-5 animate-fade-in">
           <button
             onClick={() => setSelectedPlaylist(null)}
@@ -321,30 +381,34 @@ export const LibraryScreen: React.FC = () => {
 
           <div className="p-5 rounded-3xl glass-panel flex items-center gap-4">
             <div
-              className={`w-20 h-20 rounded-2xl bg-gradient-to-br ${selectedPlaylist.coverGradient} flex items-center justify-center text-white shadow-xl shrink-0 border border-white/15`}
+              className={`w-20 h-20 rounded-2xl bg-gradient-to-br ${liveSelectedPlaylist.coverGradient} flex items-center justify-center text-white shadow-xl shrink-0 border border-white/15 overflow-hidden`}
             >
-              <ListMusic className="w-10 h-10" />
+              {liveSelectedPlaylist.coverImage ? (
+                <img src={liveSelectedPlaylist.coverImage} alt={liveSelectedPlaylist.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+              ) : (
+                <ListMusic className="w-10 h-10" />
+              )}
             </div>
 
             <div className="flex-1 min-w-0">
-              <h2 className={`text-xl font-bold truncate ${titleText}`}>{selectedPlaylist.title}</h2>
-              <p className={`text-xs mt-1 ${mutedText}`}>{selectedPlaylist.description || 'Playlist personalizada'}</p>
-              <p className={`text-xs mt-1 font-mono ${mutedText}`}>{selectedPlaylist.tracks.length} faixas no total</p>
+              <h2 className={`text-xl font-bold truncate ${titleText}`}>{liveSelectedPlaylist.title}</h2>
+              <p className={`text-xs mt-1 ${mutedText}`}>{liveSelectedPlaylist.description || 'Playlist personalizada'}</p>
+              <p className={`text-xs mt-1 font-mono ${mutedText}`}>{liveSelectedPlaylist.tracks.length} faixas no total</p>
             </div>
           </div>
 
           <div className="flex flex-wrap gap-2">
             <button
-              onClick={() => handlePlayPlaylist(selectedPlaylist)}
-              disabled={selectedPlaylist.tracks.length === 0}
+              onClick={() => handlePlayPlaylist(liveSelectedPlaylist)}
+              disabled={liveSelectedPlaylist.tracks.length === 0}
               className={`flex-1 min-h-[44px] py-3 rounded-2xl font-bold text-xs text-white ${currentAccent.bgClass} flex items-center justify-center gap-2 shadow-md disabled:opacity-40`}
             >
               <Play className="w-4 h-4 fill-current" /> Tocar Playlist
             </button>
 
             <button
-              onClick={() => handlePlayPlaylist(selectedPlaylist, true)}
-              disabled={selectedPlaylist.tracks.length === 0}
+              onClick={() => handlePlayPlaylist(liveSelectedPlaylist, true)}
+              disabled={liveSelectedPlaylist.tracks.length === 0}
               className={`min-h-[44px] py-3 px-4 rounded-2xl font-bold text-xs border flex items-center justify-center gap-2 disabled:opacity-40 ${secondaryBtn}`}
             >
               <Shuffle className="w-4 h-4" /> Aleatório
@@ -352,18 +416,22 @@ export const LibraryScreen: React.FC = () => {
 
             <button
               onClick={() => {
-                setRenameModalPl(selectedPlaylist);
-                setRenameTitleInput(selectedPlaylist.title);
+                setRenameModalPl(liveSelectedPlaylist);
+                setRenameTitleInput(liveSelectedPlaylist.title);
+                setEditDescInput(liveSelectedPlaylist.description || '');
+                setEditGradientInput(liveSelectedPlaylist.coverGradient || 'from-violet-600 to-indigo-950');
+                setEditCoverImage(liveSelectedPlaylist.coverImage || '');
+                setEditCoverError('');
               }}
               className={`min-w-[44px] min-h-[44px] p-3 rounded-2xl border flex items-center justify-center ${secondaryBtn}`}
-              title="Renomear playlist"
+              title="Editar playlist"
             >
               <Edit2 className="w-4 h-4" />
             </button>
 
             <button
               onClick={() => {
-                deletePlaylist(selectedPlaylist.id);
+                deletePlaylist(liveSelectedPlaylist.id);
                 setSelectedPlaylist(null);
               }}
               className={`min-w-[44px] min-h-[44px] p-3 rounded-2xl border text-rose-500 hover:bg-rose-500/10 flex items-center justify-center ${secondaryBtn}`}
@@ -373,7 +441,7 @@ export const LibraryScreen: React.FC = () => {
             </button>
           </div>
 
-          {selectedPlaylist.tracks.length > 3 && (
+          {liveSelectedPlaylist.tracks.length > 3 && (
             <div className="relative">
               <Search className={`absolute left-3.5 top-3.5 w-4 h-4 ${mutedText}`} />
               <input
@@ -389,14 +457,13 @@ export const LibraryScreen: React.FC = () => {
           )}
 
           <div className="space-y-2.5">
-            {selectedPlaylist.tracks.length === 0 ? (
+            {liveSelectedPlaylist.tracks.length === 0 ? (
               <div className="text-center py-12 glass-panel rounded-3xl p-6">
                 <ListMusic className={`w-10 h-10 mx-auto mb-2 ${mutedText}`} />
                 <p className={`text-sm font-semibold ${titleText}`}>Playlist vazia</p>
-                <p className={`text-xs ${mutedText}`}>Adicione faixas na tela de Início ou Pesquisar usando o botão +.</p>
               </div>
             ) : (
-              selectedPlaylist.tracks
+              liveSelectedPlaylist.tracks
                 .filter((t) => t.title.toLowerCase().includes(playlistSearch.toLowerCase()))
                 .map((track) => (
                   <div
@@ -405,14 +472,14 @@ export const LibraryScreen: React.FC = () => {
                   >
                     <div
                       className="flex items-center gap-3 flex-1 min-w-0 cursor-pointer"
-                      onClick={() => playTrack(track, selectedPlaylist.tracks)}
+                      onClick={() => playTrack(track, liveSelectedPlaylist.tracks)}
                     >
                       <div
                         className={`relative w-20 aspect-video rounded-xl overflow-hidden shrink-0 shadow-sm border ${
                           isLight ? 'border-slate-900/10' : 'border-white/10'
                         }`}
                       >
-                        <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
+                        <img src={track.thumbnail} alt={track.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                         <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                           <Play className="w-4 h-4 text-white fill-current ml-0.5" />
                         </div>
@@ -425,7 +492,11 @@ export const LibraryScreen: React.FC = () => {
                     </div>
 
                     <button
-                      onClick={() => removeTrackFromPlaylist(selectedPlaylist.id, track.id)}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeTrackFromPlaylist(liveSelectedPlaylist.id, track.id);
+                      }}
                       className={`min-w-[40px] min-h-[40px] p-2 hover:text-rose-500 flex items-center justify-center ${mutedText}`}
                       title="Remover da playlist"
                     >
@@ -443,11 +514,8 @@ export const LibraryScreen: React.FC = () => {
         <div className="space-y-4">
           {followedChannels.length === 0 ? (
             <div className="text-center py-16 glass-panel rounded-3xl p-6 space-y-3">
-              <Radio className={`w-12 h-12 mx-auto ${mutedText}`} />
-              <p className={`text-sm font-semibold ${titleText}`}>Nenhum canal seguido ainda</p>
-              <p className={`text-xs max-w-xs mx-auto ${mutedText}`}>
-                Ao ouvir faixas, toque no nome do criador e selecione "Seguir Canal" para acompanhar seus vídeos.
-              </p>
+              <Radio className={`w-10 h-10 mx-auto ${mutedText}`} />
+              <p className={`text-sm font-semibold ${titleText}`}>Nenhum canal seguido</p>
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -466,7 +534,7 @@ export const LibraryScreen: React.FC = () => {
                       }`}
                     >
                       {ch.avatar ? (
-                        <img src={ch.avatar} alt={ch.name} className="w-full h-full object-cover" />
+                        <img src={ch.avatar} alt={ch.name} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                       ) : (
                         <span className={`text-sm font-bold ${currentAccent.textClass}`}>
                           {ch.name.charAt(0).toUpperCase()}
@@ -520,11 +588,8 @@ export const LibraryScreen: React.FC = () => {
 
           {history.length === 0 ? (
             <div className="text-center py-16 glass-panel rounded-3xl p-6 space-y-3">
-              <Clock className={`w-12 h-12 mx-auto ${mutedText}`} />
-              <p className={`text-sm font-semibold ${titleText}`}>Sem histórico de reprodução</p>
-              <p className={`text-xs max-w-xs mx-auto ${mutedText}`}>
-                As faixas reproduzidas serão automaticamente registradas aqui.
-              </p>
+              <Clock className={`w-10 h-10 mx-auto ${mutedText}`} />
+              <p className={`text-sm font-semibold ${titleText}`}>Sem histórico</p>
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -540,7 +605,7 @@ export const LibraryScreen: React.FC = () => {
                         isLight ? 'border-slate-900/10' : 'border-white/10'
                       }`}
                     >
-                      <img src={item.track.thumbnail} alt={item.track.title} className="w-full h-full object-cover" />
+                      <img src={item.track.thumbnail} alt={item.track.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                       <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                         <Play className="w-4 h-4 text-white fill-current ml-0.5" />
                       </div>
@@ -562,115 +627,279 @@ export const LibraryScreen: React.FC = () => {
         </div>
       )}
 
-      {/* CREATE NEW PLAYLIST MODAL */}
-      {isCreateModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xl animate-fade-in">
-          <div className={`w-full max-w-md border rounded-3xl p-6 shadow-2xl space-y-5 ${modalSurface}`}>
+      {/* CREATE NEW PLAYLIST MODAL (centered over blurred backdrop) */}
+      {isCreateModalOpen &&
+        createPortal(
+          <div
+            onClick={() => setIsCreateModalOpen(false)}
+            className="fixed inset-0 z-[70] flex items-center justify-center p-4 pt-[calc(1rem+env(safe-area-inset-top,0px))] pb-[calc(1rem+env(safe-area-inset-bottom,0px))] bg-black/55 backdrop-blur-xl animate-fade-in overflow-y-auto"
+          >
             <div
-              className={`flex items-center justify-between border-b pb-3 ${
-                isLight ? 'border-slate-900/10' : 'border-white/10'
-              }`}
+              onClick={(e) => e.stopPropagation()}
+              className={`w-full max-w-sm border rounded-3xl p-4 shadow-2xl space-y-3 my-auto ${modalSurface}`}
             >
-              <h3 className={`font-bold text-lg ${titleText}`}>Criar Nova Playlist</h3>
-              <button onClick={() => setIsCreateModalOpen(false)} className={mutedText}>
-                <X className="w-5 h-5" />
-              </button>
+              <div
+                className={`flex items-center justify-between border-b pb-2.5 ${
+                  isLight ? 'border-slate-900/10' : 'border-white/10'
+                }`}
+              >
+                <h3 className={`font-bold text-base ${titleText}`}>Nova Playlist</h3>
+                <button
+                  type="button"
+                  onClick={() => setIsCreateModalOpen(false)}
+                  className={`p-1 rounded-full ${mutedText}`}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleCreateSubmit} className="space-y-3">
+                {/* Cover photo picker */}
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => createCoverInputRef.current?.click()}
+                    disabled={processingCover}
+                    className={`w-16 h-16 rounded-2xl bg-gradient-to-br ${newGradient} flex items-center justify-center text-white border border-white/20 shadow-md overflow-hidden shrink-0 transition-transform active:scale-95`}
+                    title="Escolher foto da capa"
+                  >
+                    {newCoverImage ? (
+                      <img src={newCoverImage} alt="Capa" className="w-full h-full object-cover" />
+                    ) : (
+                      <ImagePlus className="w-6 h-6 opacity-90" />
+                    )}
+                  </button>
+                  <div className="flex-1 min-w-0 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => createCoverInputRef.current?.click()}
+                      disabled={processingCover}
+                      className={`px-3 py-1.5 rounded-xl border text-xs font-semibold ${secondaryBtn}`}
+                    >
+                      {processingCover
+                        ? 'Processando...'
+                        : newCoverImage
+                        ? 'Trocar foto'
+                        : 'Adicionar foto'}
+                    </button>
+                    {newCoverImage && (
+                      <button
+                        type="button"
+                        onClick={() => setNewCoverImage('')}
+                        className="block text-[11px] font-semibold text-rose-500 hover:underline"
+                      >
+                        Remover foto
+                      </button>
+                    )}
+                    {coverError && (
+                      <p className="text-[11px] text-rose-500">{coverError}</p>
+                    )}
+                  </div>
+                  <input
+                    ref={createCoverInputRef}
+                    type="file"
+                    accept="image/jpeg,image/jpg,image/png,image/webp,image/gif"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handlePickCover(e.target.files?.[0], 'create');
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+
+                <div>
+                  <label className={`text-[11px] font-semibold ${mutedText}`}>Título</label>
+                  <input
+                    type="text"
+                    placeholder="Ex: Sons Noturnos, Foco Total..."
+                    value={newTitle}
+                    onChange={(e) => setNewTitle(e.target.value)}
+                    autoFocus
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border text-sm focus:outline-none focus:ring-2 focus:ring-violet-500 mt-1 ${inputSurface}`}
+                  />
+                </div>
+
+                <div>
+                  <label className={`text-[11px] font-semibold ${mutedText}`}>Descrição (Opcional)</label>
+                  <input
+                    type="text"
+                    placeholder="Breve nota..."
+                    value={newDesc}
+                    onChange={(e) => setNewDesc(e.target.value)}
+                    className={`w-full px-3.5 py-2 rounded-2xl border text-sm focus:outline-none mt-1 ${inputSurface}`}
+                  />
+                </div>
+
+                <div>
+                  <label className={`text-[11px] font-semibold ${mutedText}`}>Cor de Fundo</label>
+                  <div className="grid grid-cols-5 gap-1.5 mt-1">
+                    {gradients.map((g) => (
+                      <button
+                        key={g.value}
+                        type="button"
+                        onClick={() => setNewGradient(g.value)}
+                        title={g.label}
+                        aria-label={g.label}
+                        className={`h-8 rounded-xl bg-gradient-to-br ${g.value} border transition-transform active:scale-95 ${
+                          newGradient === g.value && !newCoverImage
+                            ? 'border-white ring-2 ring-white/50 scale-105'
+                            : 'border-white/10 opacity-85'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setIsCreateModalOpen(false)}
+                    className={`flex-1 py-2.5 rounded-2xl border font-semibold text-xs ${secondaryBtn}`}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!newTitle.trim() || processingCover}
+                    className={`flex-1 py-2.5 rounded-2xl font-bold text-xs text-white ${currentAccent.bgClass} disabled:opacity-50`}
+                  >
+                    Criar
+                  </button>
+                </div>
+              </form>
             </div>
+          </div>,
+          document.body
+        )}
 
-            <form onSubmit={handleCreateSubmit} className="space-y-4">
-              <div>
-                <label className={`text-xs font-semibold ${mutedText}`}>Título da Playlist</label>
-                <input
-                  type="text"
-                  placeholder="Ex: Sons Noturnos, Foco Total..."
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  autoFocus
-                  className={`w-full px-4 py-3 rounded-2xl border text-base focus:outline-none focus:ring-2 focus:ring-violet-500 mt-1 ${inputSurface}`}
-                />
+      {/* EDIT / RENAME PLAYLIST MODAL (centered over blurred backdrop) */}
+      {renameModalPl &&
+        createPortal(
+          <div
+            onClick={() => setRenameModalPl(null)}
+            className="fixed inset-0 z-[70] flex items-center justify-center p-4 pt-[calc(1rem+env(safe-area-inset-top,0px))] pb-[calc(1rem+env(safe-area-inset-bottom,0px))] bg-black/55 backdrop-blur-xl animate-fade-in overflow-y-auto"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className={`w-full max-w-sm border rounded-3xl p-4 shadow-2xl space-y-3 my-auto ${modalSurface}`}
+            >
+              <div
+                className={`flex items-center justify-between border-b pb-2.5 ${
+                  isLight ? 'border-slate-900/10' : 'border-white/10'
+                }`}
+              >
+                <h3 className={`font-bold text-base ${titleText}`}>Editar Playlist</h3>
+                <button
+                  type="button"
+                  onClick={() => setRenameModalPl(null)}
+                  className={`p-1 rounded-full ${mutedText}`}
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
 
-              <div>
-                <label className={`text-xs font-semibold ${mutedText}`}>Descrição (Opcional)</label>
+              <form onSubmit={handleRenameSubmit} className="space-y-3">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => editCoverInputRef.current?.click()}
+                    disabled={processingCover}
+                    className={`w-16 h-16 rounded-2xl bg-gradient-to-br ${editGradientInput} flex items-center justify-center text-white border border-white/20 shadow-md overflow-hidden shrink-0 transition-transform active:scale-95`}
+                  >
+                    {editCoverImage ? (
+                      <img src={editCoverImage} alt="Capa" className="w-full h-full object-cover" />
+                    ) : (
+                      <ImagePlus className="w-6 h-6 opacity-90" />
+                    )}
+                  </button>
+                  <div className="flex-1 min-w-0 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => editCoverInputRef.current?.click()}
+                      disabled={processingCover}
+                      className={`px-3 py-1.5 rounded-xl border text-xs font-semibold ${secondaryBtn}`}
+                    >
+                      {processingCover
+                        ? 'Processando...'
+                        : editCoverImage
+                        ? 'Trocar foto'
+                        : 'Adicionar foto'}
+                    </button>
+                    {editCoverImage && (
+                      <button
+                        type="button"
+                        onClick={() => setEditCoverImage('')}
+                        className="block text-[11px] font-semibold text-rose-500 hover:underline"
+                      >
+                        Remover foto
+                      </button>
+                    )}
+                    {editCoverError && (
+                      <p className="text-[11px] text-rose-500">{editCoverError}</p>
+                    )}
+                  </div>
+                  <input
+                    ref={editCoverInputRef}
+                    type="file"
+                    accept="image/jpeg,image/jpg,image/png,image/webp,image/gif"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handlePickCover(e.target.files?.[0], 'edit');
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+
                 <input
                   type="text"
-                  placeholder="Breve nota..."
-                  value={newDesc}
-                  onChange={(e) => setNewDesc(e.target.value)}
-                  className={`w-full px-4 py-3 rounded-2xl border text-base focus:outline-none mt-1 ${inputSurface}`}
+                  placeholder="Título da playlist"
+                  value={renameTitleInput}
+                  onChange={(e) => setRenameTitleInput(e.target.value)}
+                  className={`w-full px-3.5 py-2.5 rounded-2xl border text-sm focus:outline-none ${inputSurface}`}
                 />
-              </div>
-
-              <div>
-                <label className={`text-xs font-semibold ${mutedText}`}>Capa com Gradiente</label>
-                <div className="grid grid-cols-2 gap-2 mt-1">
+                <input
+                  type="text"
+                  placeholder="Descrição (Opcional)"
+                  value={editDescInput}
+                  onChange={(e) => setEditDescInput(e.target.value)}
+                  className={`w-full px-3.5 py-2 rounded-2xl border text-sm focus:outline-none ${inputSurface}`}
+                />
+                <div className="grid grid-cols-5 gap-1.5">
                   {gradients.map((g) => (
                     <button
                       key={g.value}
                       type="button"
-                      onClick={() => setNewGradient(g.value)}
-                      className={`p-3 rounded-2xl bg-gradient-to-r ${g.value} text-white text-xs font-bold border ${
-                        newGradient === g.value ? 'border-white ring-2 ring-white/50' : 'border-transparent'
+                      onClick={() => setEditGradientInput(g.value)}
+                      title={g.label}
+                      className={`h-8 rounded-xl bg-gradient-to-br ${g.value} border transition-transform active:scale-95 ${
+                        editGradientInput === g.value && !editCoverImage
+                          ? 'border-white ring-2 ring-white/50 scale-105'
+                          : 'border-white/10 opacity-85'
                       }`}
-                    >
-                      {g.label}
-                    </button>
+                    />
                   ))}
                 </div>
-              </div>
-
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setIsCreateModalOpen(false)}
-                  className={`flex-1 py-3 rounded-2xl border font-semibold text-sm ${secondaryBtn}`}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={!newTitle.trim()}
-                  className={`flex-1 py-3 rounded-2xl font-bold text-sm text-white ${currentAccent.bgClass} disabled:opacity-50`}
-                >
-                  Criar
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* RENAME PLAYLIST MODAL */}
-      {renameModalPl && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xl animate-fade-in">
-          <div className={`w-full max-w-sm border rounded-3xl p-6 shadow-2xl space-y-4 ${modalSurface}`}>
-            <h3 className={`font-bold text-lg ${titleText}`}>Renomear Playlist</h3>
-            <form onSubmit={handleRenameSubmit} className="space-y-4">
-              <input
-                type="text"
-                value={renameTitleInput}
-                onChange={(e) => setRenameTitleInput(e.target.value)}
-                className={`w-full px-4 py-3 rounded-2xl border text-base focus:outline-none ${inputSurface}`}
-              />
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setRenameModalPl(null)}
-                  className={`flex-1 py-2.5 rounded-xl border font-semibold text-xs ${secondaryBtn}`}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  className={`flex-1 py-2.5 rounded-xl font-bold text-xs text-white ${currentAccent.bgClass}`}
-                >
-                  Salvar
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setRenameModalPl(null)}
+                    className={`flex-1 py-2.5 rounded-xl border font-semibold text-xs ${secondaryBtn}`}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!renameTitleInput.trim() || processingCover}
+                    className={`flex-1 py-2.5 rounded-xl font-bold text-xs text-white ${currentAccent.bgClass} disabled:opacity-50`}
+                  >
+                    Salvar
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

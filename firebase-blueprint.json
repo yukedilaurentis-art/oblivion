@@ -1,0 +1,252 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile owned strictly by the authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Optional display name chosen by the user.",
+          "maxLength": 40
+        },
+        "username": {
+          "type": "string",
+          "description": "Optional unique lowercase username handle.",
+          "maxLength": 24,
+          "pattern": "^([a-z0-9_]{3,24})?$"
+        },
+        "bio": {
+          "type": "string",
+          "description": "Optional user bio.",
+          "maxLength": 240
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional avatar image data URI or HTTPS URL.",
+          "maxLength": 350000
+        },
+        "bannerURL": {
+          "type": "string",
+          "description": "Optional banner image data URI or HTTPS URL.",
+          "maxLength": 450000
+        },
+        "avatarPosition": {
+          "type": "object",
+          "description": "Avatar crop focal point and zoom."
+        },
+        "bannerPosition": {
+          "type": "object",
+          "description": "Banner crop focal point and zoom."
+        },
+        "memberSince": {
+          "type": "number",
+          "description": "Year the profile was created."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "username",
+        "bio",
+        "photoURL",
+        "bannerURL",
+        "avatarPosition",
+        "bannerPosition",
+        "memberSince",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UsernameClaim": {
+      "title": "UsernameClaim",
+      "description": "Unique username reservation mapped to a Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server reservation timestamp."
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "SavedTrack": {
+      "title": "SavedTrack",
+      "description": "Favorite or history track owned strictly by a single user.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "artist": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "duration": {
+          "type": "number"
+        },
+        "durationFormatted": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "thumbnail": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "addedAt": {
+          "type": "number"
+        },
+        "playedAt": {
+          "type": "number"
+        }
+      },
+      "required": ["ownerUid", "id", "title", "artist", "duration", "durationFormatted", "thumbnail", "category"]
+    },
+    "UserPlaylist": {
+      "title": "UserPlaylist",
+      "description": "User-created playlist isolated by owner UID.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "coverGradient": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "tracks": {
+          "type": "array",
+          "description": "Bounded list of playlist track objects (max 200)."
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      },
+      "required": ["ownerUid", "id", "title", "description", "coverGradient", "tracks", "createdAt", "updatedAt"]
+    },
+    "UserPrefs": {
+      "title": "UserPrefs",
+      "description": "User playback and content preferences isolated by owner UID.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["amoled", "dark", "light"]
+        },
+        "accentColorId": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "contentTopic": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "autoPlayNext": {
+          "type": "boolean"
+        },
+        "strictFilter": {
+          "type": "boolean"
+        },
+        "defaultMode": {
+          "type": "string",
+          "enum": ["audio", "video"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "mode", "accentColorId", "contentTopic", "autoPlayNext", "strictFilter", "defaultMode", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile documents."
+    },
+    "/usernames/{username}": {
+      "schema": { "$ref": "#/entities/UsernameClaim" },
+      "description": "Unique lowercase username registry enforced atomically."
+    },
+    "/users/{uid}/favorites/{trackId}": {
+      "schema": { "$ref": "#/entities/SavedTrack" },
+      "description": "Deduplicated favorite tracks isolated per user."
+    },
+    "/users/{uid}/history/{trackId}": {
+      "schema": { "$ref": "#/entities/SavedTrack" },
+      "description": "Deduplicated playback history isolated per user."
+    },
+    "/users/{uid}/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/UserPlaylist" },
+      "description": "User-owned playlists isolated per user."
+    },
+    "/users/{uid}/settings/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrefs" },
+      "description": "User settings and contentTopic preference."
+    }
+  }
+}
