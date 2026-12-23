@@ -10,13 +10,12 @@ on:
       runner:
         description: 'GitHub Actions macOS runner'
         required: false
-        default: 'macos-latest'
+        default: 'macos-15'
         type: choice
         options:
-          - macos-latest
           - macos-15
-          - macos-14
           - macos-15-intel
+          - macos-latest
 
 permissions:
   contents: write
@@ -28,7 +27,7 @@ concurrency:
 jobs:
   build-ios:
     name: Build, Validate & Release iOS IPA
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 40
 
     env:
