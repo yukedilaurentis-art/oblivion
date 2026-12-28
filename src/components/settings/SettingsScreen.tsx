@@ -5,6 +5,7 @@ import { EditProfileView } from '../profile/EditProfileView';
 import { DEFAULT_IMAGE_POSITION } from '../../services/firebase';
 import { OblivionIcon } from '../common/OblivionIcon';
 import { FixedScreenHeader } from '../navigation/FixedScreenHeader';
+import { SmartThumbnail } from '../common/SmartThumbnail';
 import {
   Palette,
   Volume2,
@@ -27,7 +28,7 @@ interface SettingsScreenProps {
   isActive?: boolean;
 }
 
-export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true }) => {
+const SettingsScreenInner: React.FC<SettingsScreenProps> = ({ isActive = true }) => {
   const {
     firebaseUser,
     authReady,
@@ -153,12 +154,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
   const titleText = isLight ? 'text-slate-900' : 'text-white';
   const sectionHeaderText = isLight ? 'text-slate-700' : 'text-zinc-200';
   const mutedText = isLight ? 'text-slate-500' : 'text-zinc-400';
-  const inactiveBtn = isLight
-    ? 'border-slate-900/10 bg-white/55 text-slate-600 hover:text-slate-900 hover:bg-white/80'
-    : 'border-white/10 bg-white/[0.04] text-zinc-400 hover:text-white hover:bg-white/10';
-  const activeModeBtn = isLight
-    ? `${currentAccent.borderClass} bg-white text-slate-900 font-bold shadow-md`
-    : `${currentAccent.borderClass} bg-white/15 text-white font-bold shadow-md`;
   const modalSurface = isLight
     ? 'bg-white/95 border-slate-900/10 text-slate-900 backdrop-blur-2xl'
     : 'bg-zinc-950/95 border-white/15 text-white backdrop-blur-2xl';
@@ -173,7 +168,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
     : 'Conta';
 
   return (
-    <div className="pb-36 pt-[calc(5.25rem+env(safe-area-inset-top))] px-4 max-w-lg mx-auto space-y-5 select-none">
+    <div className="w-full pb-36 pt-[calc(5.25rem+env(safe-area-inset-top))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 space-y-5 select-none">
       <FixedScreenHeader title="Configurações" isLight={isLight} isActive={isActive} />
 
       {/* COMPACT ACCOUNT CARD */}
@@ -232,7 +227,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
               type="button"
               onClick={handleGoogleLogin}
               disabled={!authReady || signingIn}
-              className={`min-h-[42px] px-4 rounded-2xl text-xs font-bold text-white ${currentAccent.bgClass} shadow-md transition-transform active:scale-95 disabled:opacity-50 shrink-0 whitespace-nowrap`}
+              className="liquid-glass-btn-active min-h-[42px] px-4 rounded-full text-xs font-bold transition-transform active:scale-95 disabled:opacity-50 shrink-0 whitespace-nowrap"
             >
               {signingIn ? 'Entrando...' : 'Entrar com Google'}
             </button>
@@ -314,44 +309,48 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
         <div className="grid grid-cols-3 gap-2">
           <button
             type="button"
-            onClick={() => updateThemeSettings({ mode: 'amoled' })}
-            className={`p-3 rounded-2xl border text-left transition-all ${
-              themeSettings.mode === 'amoled' ? activeModeBtn : inactiveBtn
+            onClick={() => updateThemeSettings({ mode: 'amoled_black' })}
+            className={`p-3 rounded-2xl text-left transition-all active:scale-[0.98] ${
+              themeSettings.mode === 'amoled_black' || themeSettings.mode === 'dark'
+                ? 'liquid-glass-btn-active'
+                : 'liquid-glass-btn'
             }`}
           >
             <div className="flex items-center justify-between gap-1">
               <Moon className="w-3.5 h-3.5 shrink-0" />
-              {themeSettings.mode === 'amoled' && <Check className={`w-3.5 h-3.5 ${currentAccent.textClass}`} />}
+              {(themeSettings.mode === 'amoled_black' || themeSettings.mode === 'dark') && (
+                <Check className={`w-3.5 h-3.5 ${currentAccent.textClass}`} />
+              )}
             </div>
-            <p className="text-xs font-bold mt-2">OLED Pro</p>
+            <p className="text-xs font-bold mt-2">AMOLED</p>
           </button>
 
           <button
             type="button"
-            onClick={() => updateThemeSettings({ mode: 'dark' })}
-            className={`p-3 rounded-2xl border text-left transition-all ${
-              themeSettings.mode === 'dark' ? activeModeBtn : inactiveBtn
+            onClick={() => updateThemeSettings({ mode: 'amoled' })}
+            className={`p-3 rounded-2xl text-left transition-all active:scale-[0.98] ${
+              themeSettings.mode === 'amoled' ? 'liquid-glass-btn-active' : 'liquid-glass-btn'
             }`}
           >
             <div className="flex items-center justify-between gap-1">
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              {themeSettings.mode === 'dark' && <Check className={`w-3.5 h-3.5 ${currentAccent.textClass}`} />}
+              {themeSettings.mode === 'amoled' && <Check className={`w-3.5 h-3.5 ${currentAccent.textClass}`} />}
             </div>
-            <p className="text-xs font-bold mt-2">Escuro</p>
+            <p className="text-xs font-bold mt-2">AMOLED Pro</p>
           </button>
 
           <button
             type="button"
             onClick={() => updateThemeSettings({ mode: 'light' })}
-            className={`p-3 rounded-2xl border text-left transition-all ${
-              themeSettings.mode === 'light' ? activeModeBtn : inactiveBtn
+            className={`p-3 rounded-2xl text-left transition-all active:scale-[0.98] ${
+              themeSettings.mode === 'light' ? 'liquid-glass-btn-active' : 'liquid-glass-btn'
             }`}
           >
             <div className="flex items-center justify-between gap-1">
               <Sun className="w-3.5 h-3.5 shrink-0 text-amber-500" />
               {themeSettings.mode === 'light' && <Check className={`w-3.5 h-3.5 ${currentAccent.textClass}`} />}
             </div>
-            <p className="text-xs font-bold mt-2">Claro</p>
+            <p className="text-xs font-bold mt-2">Branco</p>
           </button>
         </div>
 
@@ -395,10 +394,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
                 key={anim.id}
                 type="button"
                 onClick={() => updateThemeSettings({ animationSpeed: anim.id as any })}
-                className={`py-2.5 px-2 rounded-xl text-xs font-bold border transition-all ${
+                className={`py-2.5 px-2 rounded-full text-xs font-bold transition-all active:scale-95 ${
                   themeSettings.animationSpeed === anim.id
-                    ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
-                    : inactiveBtn
+                    ? 'liquid-glass-btn-active'
+                    : 'liquid-glass-btn'
                 }`}
               >
                 {anim.label}
@@ -425,10 +424,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
               key={q.id}
               type="button"
               onClick={() => updateThemeSettings({ audioQuality: q.id as any })}
-              className={`py-2.5 px-2 rounded-xl text-xs font-bold border transition-all whitespace-nowrap ${
+              className={`py-2.5 px-2 rounded-full text-xs font-bold transition-all whitespace-nowrap active:scale-95 ${
                 themeSettings.audioQuality === q.id
-                  ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
-                  : inactiveBtn
+                  ? 'liquid-glass-btn-active'
+                  : 'liquid-glass-btn'
               }`}
             >
               {q.label}
@@ -447,7 +446,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
         <button
           type="button"
           onClick={handleClearCache}
-          className="min-h-[40px] px-4 py-2 rounded-xl bg-rose-500/15 border border-rose-500/25 text-rose-500 hover:bg-rose-500/25 text-xs font-bold transition-all shrink-0 whitespace-nowrap"
+          className="liquid-glass-btn min-h-[40px] px-4 py-2 rounded-full text-rose-500 text-xs font-bold transition-all shrink-0 whitespace-nowrap active:scale-95"
         >
           {cacheCleared ? 'Limpo' : 'Limpar'}
         </button>
@@ -524,13 +523,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
                 <button
                   type="button"
                   onClick={() => setShowPrefsModal(false)}
-                  className={`flex-1 py-3 rounded-2xl border text-xs font-bold ${inactiveBtn}`}
+                  className="liquid-glass-btn flex-1 py-3 rounded-full text-xs font-bold active:scale-[0.98] transition-transform"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  className={`flex-1 py-3 rounded-2xl text-xs font-bold text-white ${currentAccent.bgClass}`}
+                  className="liquid-glass-btn-active flex-1 py-3 rounded-full text-xs font-bold active:scale-[0.98] transition-transform"
                 >
                   Salvar
                 </button>
@@ -584,7 +583,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
                     }`}
                   >
                     <div className="relative w-16 aspect-video rounded-xl overflow-hidden shrink-0">
-                      <img src={item.track.thumbnail} alt={item.track.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                      <SmartThumbnail
+                        src={item.track.thumbnail}
+                        highResSrc={item.track.highResThumbnail}
+                        videoId={item.track.id}
+                        alt={item.track.title}
+                        loading="lazy"
+                        className="w-full h-full object-cover"
+                      />
                       <div className="absolute inset-0 bg-black/30 flex items-center justify-center">
                         <Play className="w-3.5 h-3.5 text-white fill-current ml-0.5" />
                       </div>
@@ -603,3 +609,5 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ isActive = true 
     </div>
   );
 };
+
+export const SettingsScreen = React.memo(SettingsScreenInner);

@@ -616,7 +616,12 @@ export async function saveUserPrefsRemote(
   try {
     const payload: Record<string, any> = {
       ownerUid: uid,
-      mode: settings.mode === 'light' || settings.mode === 'dark' ? settings.mode : 'amoled',
+      mode:
+        settings.mode === 'light'
+          ? 'light'
+          : settings.mode === 'amoled_black' || settings.mode === 'dark'
+          ? 'amoled_black'
+          : 'amoled',
       accentColorId: String(settings.accentColorId || 'roxo').slice(0, 32),
       contentTopic: String(settings.contentTopic || '').trim().slice(0, 80),
       autoPlayNext: Boolean(settings.autoPlayNext ?? true),

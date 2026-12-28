@@ -4,6 +4,7 @@ import { useAudio } from '../../context/AudioContext';
 import { Playlist } from '../../types/player';
 import { processProfileImage } from '../../utils/imageUpload';
 import { FixedScreenHeader } from '../navigation/FixedScreenHeader';
+import { SmartThumbnail } from '../common/SmartThumbnail';
 import {
   Heart,
   ListMusic,
@@ -25,7 +26,7 @@ interface LibraryScreenProps {
   isActive?: boolean;
 }
 
-export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true }) => {
+const LibraryScreenInner: React.FC<LibraryScreenProps> = ({ isActive = true }) => {
   const {
     favorites,
     playlists,
@@ -168,7 +169,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
   };
 
   return (
-    <div className="pb-36 pt-[calc(5.25rem+env(safe-area-inset-top))] px-4 max-w-lg mx-auto space-y-6 select-none">
+    <div className="w-full pb-36 pt-[calc(5.25rem+env(safe-area-inset-top))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 space-y-6 select-none">
       <FixedScreenHeader
         title="Sua Biblioteca"
         isLight={isLight}
@@ -176,7 +177,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
         right={
           <button
             onClick={() => setIsCreateModalOpen(true)}
-            className={`min-h-[44px] px-3.5 py-2 rounded-2xl font-bold text-xs text-white whitespace-nowrap ${currentAccent.bgClass} flex items-center gap-1.5 shadow-md transition-transform active:scale-95 shrink-0`}
+            className="liquid-glass-btn-active min-h-[44px] px-3.5 py-2 rounded-full font-bold text-xs whitespace-nowrap flex items-center gap-1.5 transition-transform active:scale-95 shrink-0"
           >
             <Plus className="w-4 h-4" />
             <span>Nova Playlist</span>
@@ -185,16 +186,16 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
       />
 
       {/* Tabs */}
-      <div className="flex glass-panel p-1 rounded-2xl overflow-x-auto no-scrollbar">
+      <div className="liquid-glass flex p-1 rounded-full overflow-x-auto no-scrollbar gap-1">
         <button
           onClick={() => {
             setActiveTab('favorites');
             setSelectedPlaylist(null);
           }}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center justify-center gap-1.5 ${
+          className={`flex-1 py-2.5 px-3 rounded-full text-xs font-bold transition-all whitespace-nowrap flex items-center justify-center gap-1.5 ${
             activeTab === 'favorites' && !selectedPlaylist
-              ? `${currentAccent.bgClass} text-white shadow-md`
-              : `${mutedText} ${isLight ? 'hover:text-slate-900' : 'hover:text-white'}`
+              ? 'liquid-glass-btn-active'
+              : `${mutedText} ${isLight ? 'hover:text-neutral-900' : 'hover:text-white'}`
           }`}
         >
           <Heart className="w-3.5 h-3.5" />
@@ -206,10 +207,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
             setActiveTab('playlists');
             setSelectedPlaylist(null);
           }}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center justify-center gap-1.5 ${
+          className={`flex-1 py-2.5 px-3 rounded-full text-xs font-bold transition-all whitespace-nowrap flex items-center justify-center gap-1.5 ${
             activeTab === 'playlists' || selectedPlaylist
-              ? `${currentAccent.bgClass} text-white shadow-md`
-              : `${mutedText} ${isLight ? 'hover:text-slate-900' : 'hover:text-white'}`
+              ? 'liquid-glass-btn-active'
+              : `${mutedText} ${isLight ? 'hover:text-neutral-900' : 'hover:text-white'}`
           }`}
         >
           <ListMusic className="w-3.5 h-3.5" />
@@ -221,10 +222,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
             setActiveTab('channels');
             setSelectedPlaylist(null);
           }}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center justify-center gap-1.5 ${
+          className={`flex-1 py-2.5 px-3 rounded-full text-xs font-bold transition-all whitespace-nowrap flex items-center justify-center gap-1.5 ${
             activeTab === 'channels' && !selectedPlaylist
-              ? `${currentAccent.bgClass} text-white shadow-md`
-              : `${mutedText} ${isLight ? 'hover:text-slate-900' : 'hover:text-white'}`
+              ? 'liquid-glass-btn-active'
+              : `${mutedText} ${isLight ? 'hover:text-neutral-900' : 'hover:text-white'}`
           }`}
         >
           <Radio className="w-3.5 h-3.5" />
@@ -236,10 +237,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
             setActiveTab('history');
             setSelectedPlaylist(null);
           }}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center justify-center gap-1.5 ${
+          className={`flex-1 py-2.5 px-3 rounded-full text-xs font-bold transition-all whitespace-nowrap flex items-center justify-center gap-1.5 ${
             activeTab === 'history' && !selectedPlaylist
-              ? `${currentAccent.bgClass} text-white shadow-md`
-              : `${mutedText} ${isLight ? 'hover:text-slate-900' : 'hover:text-white'}`
+              ? 'liquid-glass-btn-active'
+              : `${mutedText} ${isLight ? 'hover:text-neutral-900' : 'hover:text-white'}`
           }`}
         >
           <Clock className="w-3.5 h-3.5" />
@@ -254,14 +255,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
             <div className="flex gap-2">
               <button
                 onClick={handlePlayAllFavorites}
-                className={`flex-1 py-3 rounded-2xl font-bold text-xs text-white ${currentAccent.bgClass} flex items-center justify-center gap-2 shadow-md`}
+                className="liquid-glass-btn-active flex-1 py-3 rounded-full font-bold text-xs flex items-center justify-center gap-2 active:scale-[0.98] transition-transform"
               >
                 <Play className="w-4 h-4 fill-current" />
                 Ouvir Todas ({favorites.length})
               </button>
               <button
                 onClick={handleShuffleFavorites}
-                className={`py-3 px-5 rounded-2xl font-bold text-xs border flex items-center justify-center gap-2 transition-colors ${secondaryBtn}`}
+                className="liquid-glass-btn py-3 px-5 rounded-full font-bold text-xs flex items-center justify-center gap-2 active:scale-[0.98] transition-transform"
               >
                 <Shuffle className="w-4 h-4" />
                 Aleatório
@@ -275,11 +276,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
               <p className={`text-sm font-semibold ${titleText}`}>Nenhuma faixa favorita</p>
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
               {favorites.map((track) => (
                 <div
                   key={track.id}
-                  className={`group flex items-center justify-between gap-2 p-3 rounded-2xl glass-panel transition-all ${cardHover}`}
+                  className={`cv-auto group flex items-center justify-between gap-2 p-3 rounded-2xl glass-panel transition-all ${cardHover}`}
                 >
                   <div
                     className="flex items-center gap-3 flex-1 min-w-0 cursor-pointer"
@@ -290,7 +291,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
                         isLight ? 'border-slate-900/10' : 'border-white/10'
                       }`}
                     >
-                      <img src={track.thumbnail} alt={track.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                      <SmartThumbnail
+                        src={track.thumbnail}
+                        highResSrc={track.highResThumbnail}
+                        videoId={track.id}
+                        alt={track.title}
+                        loading="lazy"
+                        className="w-full h-full object-cover"
+                      />
                       <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                         <Play className="w-4 h-4 text-white fill-current ml-0.5" />
                       </div>
@@ -322,7 +330,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
       {/* TAB 2: PLAYLISTS OVERVIEW */}
       {activeTab === 'playlists' && !selectedPlaylist && (
         <div className="space-y-4">
-          <div className="grid grid-cols-1 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {playlists.map((pl) => (
               <div
                 key={pl.id}
@@ -351,7 +359,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
                   <button
                     onClick={() => handlePlayPlaylist(pl)}
                     disabled={pl.tracks.length === 0}
-                    className={`min-w-[44px] min-h-[44px] rounded-full ${currentAccent.bgClass} text-white shadow-md disabled:opacity-40 flex items-center justify-center transition-transform active:scale-90`}
+                    className="liquid-glass-btn-active min-w-[44px] min-h-[44px] rounded-full disabled:opacity-40 flex items-center justify-center transition-transform active:scale-90"
                   >
                     <Play className="w-4 h-4 fill-current ml-0.5" />
                   </button>
@@ -401,7 +409,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
             <button
               onClick={() => handlePlayPlaylist(liveSelectedPlaylist)}
               disabled={liveSelectedPlaylist.tracks.length === 0}
-              className={`flex-1 min-h-[44px] py-3 rounded-2xl font-bold text-xs text-white ${currentAccent.bgClass} flex items-center justify-center gap-2 shadow-md disabled:opacity-40`}
+              className="liquid-glass-btn-active flex-1 min-h-[44px] py-3 rounded-full font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-40 active:scale-[0.98] transition-transform"
             >
               <Play className="w-4 h-4 fill-current" /> Tocar Playlist
             </button>
@@ -409,7 +417,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
             <button
               onClick={() => handlePlayPlaylist(liveSelectedPlaylist, true)}
               disabled={liveSelectedPlaylist.tracks.length === 0}
-              className={`min-h-[44px] py-3 px-4 rounded-2xl font-bold text-xs border flex items-center justify-center gap-2 disabled:opacity-40 ${secondaryBtn}`}
+              className="liquid-glass-btn min-h-[44px] py-3 px-4 rounded-full font-bold text-xs flex items-center justify-center gap-2 disabled:opacity-40 active:scale-[0.98] transition-transform"
             >
               <Shuffle className="w-4 h-4" /> Aleatório
             </button>
@@ -423,7 +431,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
                 setEditCoverImage(liveSelectedPlaylist.coverImage || '');
                 setEditCoverError('');
               }}
-              className={`min-w-[44px] min-h-[44px] p-3 rounded-2xl border flex items-center justify-center ${secondaryBtn}`}
+              className="liquid-glass-btn min-w-[44px] min-h-[44px] p-3 rounded-full flex items-center justify-center active:scale-90 transition-transform"
               title="Editar playlist"
             >
               <Edit2 className="w-4 h-4" />
@@ -434,7 +442,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
                 deletePlaylist(liveSelectedPlaylist.id);
                 setSelectedPlaylist(null);
               }}
-              className={`min-w-[44px] min-h-[44px] p-3 rounded-2xl border text-rose-500 hover:bg-rose-500/10 flex items-center justify-center ${secondaryBtn}`}
+              className="liquid-glass-btn min-w-[44px] min-h-[44px] p-3 rounded-full text-rose-500 flex items-center justify-center active:scale-90 transition-transform"
               title="Excluir playlist"
             >
               <Trash2 className="w-4 h-4" />
@@ -456,9 +464,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
             </div>
           )}
 
-          <div className="space-y-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
             {liveSelectedPlaylist.tracks.length === 0 ? (
-              <div className="text-center py-12 glass-panel rounded-3xl p-6">
+              <div className="md:col-span-2 xl:col-span-3 text-center py-12 glass-panel rounded-3xl p-6">
                 <ListMusic className={`w-10 h-10 mx-auto mb-2 ${mutedText}`} />
                 <p className={`text-sm font-semibold ${titleText}`}>Playlist vazia</p>
               </div>
@@ -468,7 +476,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
                 .map((track) => (
                   <div
                     key={track.id}
-                    className={`group flex items-center justify-between gap-2 p-3 rounded-2xl glass-panel transition-all ${cardHover}`}
+                    className={`cv-auto group flex items-center justify-between gap-2 p-3 rounded-2xl glass-panel transition-all ${cardHover}`}
                   >
                     <div
                       className="flex items-center gap-3 flex-1 min-w-0 cursor-pointer"
@@ -479,7 +487,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
                           isLight ? 'border-slate-900/10' : 'border-white/10'
                         }`}
                       >
-                        <img src={track.thumbnail} alt={track.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                        <SmartThumbnail
+                          src={track.thumbnail}
+                          highResSrc={track.highResThumbnail}
+                          videoId={track.id}
+                          alt={track.title}
+                          loading="lazy"
+                          className="w-full h-full object-cover"
+                        />
                         <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                           <Play className="w-4 h-4 text-white fill-current ml-0.5" />
                         </div>
@@ -518,7 +533,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
               <p className={`text-sm font-semibold ${titleText}`}>Nenhum canal seguido</p>
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
               {followedChannels.map((ch) => (
                 <div
                   key={ch.name}
@@ -533,13 +548,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
                         isLight ? 'border-slate-900/10 bg-slate-200' : 'border-white/15 bg-white/10'
                       }`}
                     >
-                      {ch.avatar ? (
-                        <img src={ch.avatar} alt={ch.name} loading="lazy" decoding="async" className="w-full h-full object-cover" />
-                      ) : (
-                        <span className={`text-sm font-bold ${currentAccent.textClass}`}>
-                          {ch.name.charAt(0).toUpperCase()}
-                        </span>
-                      )}
+                      <SmartThumbnail
+                        src={ch.avatar}
+                        alt={ch.name}
+                        variant="avatar"
+                        fallbackLabel={ch.name}
+                        loading="lazy"
+                        className="w-full h-full object-cover"
+                      />
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className={`text-sm font-bold truncate flex items-center gap-1.5 ${titleText}`}>
@@ -592,12 +608,12 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
               <p className={`text-sm font-semibold ${titleText}`}>Sem histórico</p>
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
               {history.map((item, idx) => (
                 <div
                   key={`${item.track.id}-${item.playedAt}-${idx}`}
                   onClick={() => playTrack(item.track)}
-                  className={`group flex items-center justify-between gap-2 p-3 rounded-2xl glass-panel cursor-pointer transition-all ${cardHover}`}
+                  className={`cv-auto group flex items-center justify-between gap-2 p-3 rounded-2xl glass-panel cursor-pointer transition-all ${cardHover}`}
                 >
                   <div className="flex items-center gap-3 flex-1 min-w-0">
                     <div
@@ -605,7 +621,14 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
                         isLight ? 'border-slate-900/10' : 'border-white/10'
                       }`}
                     >
-                      <img src={item.track.thumbnail} alt={item.track.title} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                      <SmartThumbnail
+                        src={item.track.thumbnail}
+                        highResSrc={item.track.highResThumbnail}
+                        videoId={item.track.id}
+                        alt={item.track.title}
+                        loading="lazy"
+                        className="w-full h-full object-cover"
+                      />
                       <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                         <Play className="w-4 h-4 text-white fill-current ml-0.5" />
                       </div>
@@ -903,3 +926,5 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ isActive = true })
     </div>
   );
 };
+
+export const LibraryScreen = React.memo(LibraryScreenInner);

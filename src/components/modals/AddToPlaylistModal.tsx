@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useAudio } from '../../context/AudioContext';
 import { Track } from '../../types/player';
 import { Plus, Check, X, ListMusic } from 'lucide-react';
+import { SmartThumbnail } from '../common/SmartThumbnail';
 
 interface AddToPlaylistModalProps {
   track: Track | null;
@@ -82,10 +83,17 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({ track, i
             isLight ? 'bg-slate-900/5 border-slate-900/10' : 'bg-white/5 border-white/10'
           }`}
         >
-          <img
+          <SmartThumbnail
             src={track.thumbnail}
+            highResSrc={track.highResThumbnail}
+            videoId={track.id}
             alt={track.title}
-            className="w-20 aspect-video rounded-xl object-cover shadow-sm shrink-0"
+            fallbackLabel={track.artist}
+            size="small"
+            priority
+            containerClassName="w-20 aspect-video rounded-xl shadow-sm shrink-0"
+            className="w-full h-full object-cover"
+            loading="eager"
           />
           <div className="flex-1 min-w-0">
             <p className={`text-sm font-medium truncate ${titleText}`}>{track.title}</p>

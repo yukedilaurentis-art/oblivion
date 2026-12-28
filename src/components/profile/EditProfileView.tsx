@@ -194,7 +194,7 @@ export const EditProfileView: React.FC<EditProfileViewProps> = ({ onCancel, onSa
 
   return (
     <div className={`min-h-screen pb-40 select-none ${pageBg}`}>
-      <form onSubmit={handleSave} className="max-w-2xl mx-auto px-4 sm:px-6 pt-[calc(env(safe-area-inset-top,0px)+1.25rem)] space-y-5">
+      <form onSubmit={handleSave} className="w-full pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 pt-[calc(env(safe-area-inset-top,0px)+1.25rem)] space-y-5">
         {/* Header Bar */}
         <div className="flex items-center justify-between gap-3 py-1">
           <button

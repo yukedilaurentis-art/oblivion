@@ -48,8 +48,8 @@ export interface Playlist {
   updatedAt: number;
 }
 
-export type ThemeMode = 'dark' | 'amoled' | 'light';
-export type AppTheme = 'oled' | 'dark' | 'light';
+export type ThemeMode = 'amoled_black' | 'amoled' | 'light' | 'dark';
+export type AppTheme = 'amoled-pure' | 'oled' | 'light';
 export type AccentColor = 'roxo' | 'rosa' | 'azul' | 'dourado' | 'verde' | 'vermelho';
 
 export interface AccentColorOption {

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { startTransition } from 'react';
 import { useAudio } from '../../context/AudioContext';
 import { Home, Search, Library, Settings } from 'lucide-react';
 
@@ -11,15 +11,18 @@ const NAV_ITEMS: { id: TabId; label: string; icon: typeof Home }[] = [
   { id: 'settings', label: 'Ajustes', icon: Settings },
 ];
 
-export const BottomNav: React.FC = () => {
+const BottomNavInner: React.FC = () => {
   const { activeTab, setActiveTab, setIsProfileScreenOpen } = useAudio();
 
   const handleNavClick = (id: TabId) => {
     setIsProfileScreenOpen(false);
     if (id === 'home' && activeTab === 'home') {
-      window.dispatchEvent(new CustomEvent('oblivion-refresh-home'));
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      window.dispatchEvent(new CustomEvent('oblivion-home-scroll-top'));
     } else {
-      setActiveTab(id);
+      startTransition(() => {
+        setActiveTab(id);
+      });
     }
   };
 
@@ -52,14 +55,15 @@ export const BottomNav: React.FC = () => {
               key={item.id}
               type="button"
               onClick={() => handleNavClick(item.id)}
-              className={`relative z-10 h-12 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors duration-200 ${
+              aria-label={item.label}
+              aria-current={active ? 'page' : undefined}
+              className={`relative z-10 h-12 min-h-[48px] rounded-full flex items-center justify-center transition-all duration-200 active:scale-95 ${
                 active
-                  ? 'text-accent dark:text-white font-semibold'
-                  : 'text-slate-600/90 dark:text-slate-300/80 font-medium'
+                  ? 'text-neutral-950 dark:text-white'
+                  : 'text-neutral-600/85 dark:text-neutral-300/70 hover:text-neutral-900 dark:hover:text-white'
               }`}
             >
-              <Icon className="w-[18px] h-[18px]" strokeWidth={active ? 2.4 : 1.9} />
-              <span className="text-[10px] leading-none whitespace-nowrap">{item.label}</span>
+              <Icon className="w-[22px] h-[22px]" strokeWidth={active ? 2.35 : 1.85} />
             </button>
           );
         })}
@@ -68,3 +72,4 @@ export const BottomNav: React.FC = () => {
   );
 };
 
+export const BottomNav = React.memo(BottomNavInner);

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Track,
@@ -106,6 +106,12 @@ function normalizeAccentId(raw?: string): string {
   return ACCENT_COLORS.some((c) => c.id === mapped) ? mapped : 'roxo';
 }
 
+function normalizeThemeMode(raw?: string): ThemeSettings['mode'] {
+  if (raw === 'light') return 'light';
+  if (raw === 'amoled_black' || raw === 'dark') return 'amoled_black';
+  return 'amoled';
+}
+
 export interface HomeOverviewData {
   paraVoce: Track[];
   sections: {
@@ -166,8 +172,6 @@ interface AudioContextType {
   // Track & Player state
   currentTrack: Track | null;
   isPlaying: boolean;
-  currentTime: number;
-  duration: number;
   volume: number;
   isMuted: boolean;
   playbackRate: number;
@@ -243,7 +247,13 @@ interface AudioContextType {
   handlePlaybackEnded: () => void;
 }
 
+interface PlaybackTimeContextType {
+  currentTime: number;
+  duration: number;
+}
+
 const AudioContext = createContext<AudioContextType | undefined>(undefined);
+const PlaybackTimeContext = createContext<PlaybackTimeContextType>({ currentTime: 0, duration: 200 });
 
 const LOCAL_STORAGE_KEY_SETTINGS = 'oblivion_settings_v2';
 const LOCAL_STORAGE_KEY_LAST_TRACK = 'oblivion_last_track_v2';
@@ -370,6 +380,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return {
         ...DEFAULT_SETTINGS,
         ...saved,
+        mode: normalizeThemeMode(saved.mode),
         accentColorId: normalizeAccentId(saved.accentColorId),
         contentTopic: typeof saved.contentTopic === 'string' ? saved.contentTopic : '',
       };
@@ -444,6 +455,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             setThemeSettings((prev) => ({
               ...prev,
               ...remote.prefs,
+              mode: normalizeThemeMode(remote.prefs?.mode || prev.mode),
               accentColorId: normalizeAccentId(remote.prefs?.accentColorId || prev.accentColorId),
               contentTopic:
                 typeof remote.prefs?.contentTopic === 'string'
@@ -677,8 +689,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, []);
 
   useEffect(() => {
-    if (currentTopChannel) {
-      fetchRecommendedLatest(true);
+    if (currentTopChannel && !recommendedLatestRef.current) {
+      fetchRecommendedLatest(false);
     }
   }, [currentTopChannel, themeSettings.contentTopic, fetchRecommendedLatest]);
 
@@ -863,27 +875,37 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     root.setAttribute('data-accent', accentId);
     root.style.setProperty('--color-accent-hex', currentAccent.hex);
 
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (themeSettings.mode === 'light') {
       root.setAttribute('data-theme', 'light');
       root.classList.remove('dark');
       root.classList.add('light');
-      document.body.style.backgroundColor = '#f8fafc';
+      root.style.removeProperty('--bg-primary');
+      root.style.backgroundColor = '#f4f6fa';
+      document.body.style.backgroundColor = '#f4f6fa';
       document.body.classList.add('mode-light');
-      document.body.classList.remove('mode-amoled', 'mode-dark');
-    } else if (themeSettings.mode === 'dark') {
-      root.setAttribute('data-theme', 'dark');
+      document.body.classList.remove('mode-amoled', 'mode-amoled-pure', 'mode-dark');
+      if (metaTheme) metaTheme.setAttribute('content', '#f4f6fa');
+    } else if (themeSettings.mode === 'amoled_black' || themeSettings.mode === 'dark') {
+      root.setAttribute('data-theme', 'amoled-pure');
       root.classList.add('dark');
       root.classList.remove('light');
-      document.body.style.backgroundColor = '#0f172a';
-      document.body.classList.add('mode-dark');
-      document.body.classList.remove('mode-amoled', 'mode-light');
+      root.style.setProperty('--bg-primary', '#000000');
+      root.style.backgroundColor = '#000000';
+      document.body.style.backgroundColor = '#000000';
+      document.body.classList.add('mode-amoled-pure');
+      document.body.classList.remove('mode-amoled', 'mode-dark', 'mode-light');
+      if (metaTheme) metaTheme.setAttribute('content', '#000000');
     } else {
       root.setAttribute('data-theme', 'oled');
       root.classList.add('dark');
       root.classList.remove('light');
+      root.style.removeProperty('--bg-primary');
+      root.style.backgroundColor = '#000000';
       document.body.style.backgroundColor = '#000000';
       document.body.classList.add('mode-amoled');
-      document.body.classList.remove('mode-dark', 'mode-light');
+      document.body.classList.remove('mode-amoled-pure', 'mode-dark', 'mode-light');
+      if (metaTheme) metaTheme.setAttribute('content', '#000000');
     }
 
     document.body.classList.remove('anim-snappy', 'anim-reduced');
@@ -917,10 +939,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     ytPlayerRef.current = player;
   }, []);
 
+  const lastMediaPosUpdateRef = useRef<number>(0);
+
   const updateCurrentTimeFromPlayer = useCallback((time: number, dur?: number) => {
-    setCurrentTime(time);
+    currentTimeRef.current = time;
+    setCurrentTime((prev) => (Math.abs(prev - time) >= 0.15 ? time : prev));
     if (dur && dur > 0) {
-      setDuration(dur);
+      durationRef.current = dur;
+      setDuration((prev) => (Math.abs(prev - dur) >= 0.5 ? dur : prev));
     }
   }, []);
 
@@ -1116,7 +1142,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const previousTrack = useCallback(() => {
     if (queue.length === 0) return;
 
-    if (currentTime > 3) {
+    if (currentTimeRef.current > 3) {
       seek(0);
       return;
     }
@@ -1131,7 +1157,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setQueueIndex(prevIdx);
       playTrack(prevTrk, undefined, { openFullPlayer: false });
     }
-  }, [queue, queueIndex, currentTime, playTrack, seek]);
+  }, [queue, queueIndex, playTrack, seek]);
 
   // System MediaSession Sync for Background Audio & PiP Control
   useEffect(() => {
@@ -1213,6 +1239,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       currentTrack &&
       duration > 0
     ) {
+      const now = Date.now();
+      // Throttle MediaSession position sync to ~1Hz to avoid excessive IPC overhead during playback
+      if (now - lastMediaPosUpdateRef.current < 950 && currentTime > 1) return;
+      lastMediaPosUpdateRef.current = now;
       try {
         const safeDuration = Math.max(duration, 1);
         navigator.mediaSession.setPositionState({
@@ -1575,6 +1605,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const merged: ThemeSettings = {
         ...prev,
         ...newPartial,
+        mode: newPartial.mode ? normalizeThemeMode(newPartial.mode) : normalizeThemeMode(prev.mode),
         accentColorId: newPartial.accentColorId
           ? normalizeAccentId(newPartial.accentColorId)
           : prev.accentColorId,
@@ -1587,105 +1618,191 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
   }, []);
 
+  const audioContextValue = useMemo<AudioContextType>(
+    () => ({
+      firebaseUser,
+      authReady,
+      userProfile,
+      setUserProfile,
+      loginGoogle,
+      logoutGoogle,
+      authError,
+      clearAuthError,
+      isProfileScreenOpen,
+      setIsProfileScreenOpen,
+      activeTab,
+      setActiveTab,
+      isFullPlayerOpen,
+      setIsFullPlayerOpen,
+      isVideoModeActive,
+      setIsVideoModeActive,
+      videoSlotRect,
+      setVideoSlotRect,
+      homeOverviewData,
+      isHomeLoaded,
+      setHomeOverviewData,
+      fetchHomeOverview,
+      recommendedLatest,
+      isRecommendedLatestLoading,
+      fetchRecommendedLatest,
+      davidHerickLatest: recommendedLatest,
+      isDavidHerickLoading: isRecommendedLatestLoading,
+      fetchDavidHerickLatest: fetchRecommendedLatest,
+      currentTrack,
+      isPlaying,
+      volume,
+      isMuted,
+      playbackRate,
+      isShuffle,
+      repeatMode,
+      queue,
+      queueIndex,
+      sleepTimerEndsAt,
+      sleepTimerMinutes,
+      playTrack,
+      togglePlayPause,
+      nextTrack,
+      previousTrack,
+      seek,
+      setVolume,
+      toggleMute,
+      setPlaybackRate,
+      toggleShuffle,
+      toggleRepeat,
+      addToQueue,
+      removeFromQueue,
+      reorderQueue,
+      clearQueue,
+      dismissPlayer,
+      setSleepTimer,
+      favorites,
+      toggleFavorite,
+      isFavorite,
+      playlists,
+      createPlaylist,
+      updatePlaylist,
+      addTrackToPlaylist,
+      removeTrackFromPlaylist,
+      deletePlaylist,
+      renamePlaylist,
+      history,
+      clearHistory,
+      followedChannels,
+      toggleFollowChannel,
+      isChannelFollowed,
+      selectedChannelName,
+      openChannelModal,
+      closeChannelModal,
+      searchQuery,
+      setSearchQuery,
+      recentSearches,
+      addRecentSearch,
+      removeRecentSearch,
+      clearRecentSearches,
+      pasteAndPlayUrl,
+      themeSettings,
+      updateThemeSettings,
+      currentAccent,
+      setYtPlayerInstance,
+      ytPlayerRef,
+      playGestureHandlerRef,
+      isAutoplayMuted,
+      setIsAutoplayMuted,
+      unmuteAutoplay,
+      updateCurrentTimeFromPlayer,
+      handlePlaybackEnded,
+    }),
+    [
+      firebaseUser,
+      authReady,
+      userProfile,
+      loginGoogle,
+      logoutGoogle,
+      authError,
+      clearAuthError,
+      isProfileScreenOpen,
+      activeTab,
+      isFullPlayerOpen,
+      isVideoModeActive,
+      videoSlotRect,
+      homeOverviewData,
+      isHomeLoaded,
+      fetchHomeOverview,
+      recommendedLatest,
+      isRecommendedLatestLoading,
+      fetchRecommendedLatest,
+      currentTrack,
+      isPlaying,
+      volume,
+      isMuted,
+      playbackRate,
+      isShuffle,
+      repeatMode,
+      queue,
+      queueIndex,
+      sleepTimerEndsAt,
+      sleepTimerMinutes,
+      playTrack,
+      togglePlayPause,
+      nextTrack,
+      previousTrack,
+      seek,
+      setVolume,
+      toggleMute,
+      setPlaybackRate,
+      toggleShuffle,
+      toggleRepeat,
+      addToQueue,
+      removeFromQueue,
+      reorderQueue,
+      clearQueue,
+      dismissPlayer,
+      setSleepTimer,
+      favorites,
+      toggleFavorite,
+      isFavorite,
+      playlists,
+      createPlaylist,
+      updatePlaylist,
+      addTrackToPlaylist,
+      removeTrackFromPlaylist,
+      deletePlaylist,
+      renamePlaylist,
+      history,
+      clearHistory,
+      followedChannels,
+      toggleFollowChannel,
+      isChannelFollowed,
+      selectedChannelName,
+      openChannelModal,
+      closeChannelModal,
+      searchQuery,
+      recentSearches,
+      addRecentSearch,
+      removeRecentSearch,
+      clearRecentSearches,
+      pasteAndPlayUrl,
+      themeSettings,
+      updateThemeSettings,
+      currentAccent,
+      setYtPlayerInstance,
+      isAutoplayMuted,
+      unmuteAutoplay,
+      updateCurrentTimeFromPlayer,
+      handlePlaybackEnded,
+    ]
+  );
+
+  const playbackTimeValue = useMemo<PlaybackTimeContextType>(
+    () => ({ currentTime, duration }),
+    [currentTime, duration]
+  );
+
   return (
-    <AudioContext.Provider
-      value={{
-        firebaseUser,
-        authReady,
-        userProfile,
-        setUserProfile,
-        loginGoogle,
-        logoutGoogle,
-        authError,
-        clearAuthError,
-        isProfileScreenOpen,
-        setIsProfileScreenOpen,
-        activeTab,
-        setActiveTab,
-        isFullPlayerOpen,
-        setIsFullPlayerOpen,
-        isVideoModeActive,
-        setIsVideoModeActive,
-        videoSlotRect,
-        setVideoSlotRect,
-        homeOverviewData,
-        isHomeLoaded,
-        setHomeOverviewData,
-        fetchHomeOverview,
-        recommendedLatest,
-        isRecommendedLatestLoading,
-        fetchRecommendedLatest,
-        davidHerickLatest: recommendedLatest,
-        isDavidHerickLoading: isRecommendedLatestLoading,
-        fetchDavidHerickLatest: fetchRecommendedLatest,
-        currentTrack,
-        isPlaying,
-        currentTime,
-        duration,
-        volume,
-        isMuted,
-        playbackRate,
-        isShuffle,
-        repeatMode,
-        queue,
-        queueIndex,
-        sleepTimerEndsAt,
-        sleepTimerMinutes,
-        playTrack,
-        togglePlayPause,
-        nextTrack,
-        previousTrack,
-        seek,
-        setVolume,
-        toggleMute,
-        setPlaybackRate,
-        toggleShuffle,
-        toggleRepeat,
-        addToQueue,
-        removeFromQueue,
-        reorderQueue,
-        clearQueue,
-        dismissPlayer,
-        setSleepTimer,
-        favorites,
-        toggleFavorite,
-        isFavorite,
-        playlists,
-        createPlaylist,
-        updatePlaylist,
-        addTrackToPlaylist,
-        removeTrackFromPlaylist,
-        deletePlaylist,
-        renamePlaylist,
-        history,
-        clearHistory,
-        followedChannels,
-        toggleFollowChannel,
-        isChannelFollowed,
-        selectedChannelName,
-        openChannelModal,
-        closeChannelModal,
-        searchQuery,
-        setSearchQuery,
-        recentSearches,
-        addRecentSearch,
-        removeRecentSearch,
-        clearRecentSearches,
-        pasteAndPlayUrl,
-        themeSettings,
-        updateThemeSettings,
-        currentAccent,
-        setYtPlayerInstance,
-        ytPlayerRef,
-        playGestureHandlerRef,
-        isAutoplayMuted,
-        setIsAutoplayMuted,
-        unmuteAutoplay,
-        updateCurrentTimeFromPlayer,
-        handlePlaybackEnded,
-      }}
-    >
-      {children}
+    <AudioContext.Provider value={audioContextValue}>
+      <PlaybackTimeContext.Provider value={playbackTimeValue}>
+        {children}
+      </PlaybackTimeContext.Provider>
       <ChannelModal
         channelName={selectedChannelName}
         isOpen={!!selectedChannelName}
@@ -1702,3 +1819,5 @@ export const useAudio = () => {
   }
   return context;
 };
+
+export const usePlaybackTime = () => useContext(PlaybackTimeContext);

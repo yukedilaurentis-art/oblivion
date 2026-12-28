@@ -4,6 +4,7 @@ import { Track, Channel } from '../../types/player';
 import { useAudio } from '../../context/AudioContext';
 import { isCapacitorNative } from '../../utils/native';
 import { searchYouTubeOnline } from '../../utils/youtube';
+import { SmartThumbnail } from '../common/SmartThumbnail';
 
 interface ChannelModalProps {
   channelName: string | null;
@@ -115,13 +116,15 @@ export const ChannelModal: React.FC<ChannelModalProps> = ({ channelName, isOpen,
                 isLight ? 'border-slate-900/10 bg-slate-200' : 'border-white/20 bg-white/10'
               }`}
             >
-              {channelData?.avatar ? (
-                <img src={channelData.avatar} alt={channelName} className="w-full h-full object-cover" />
-              ) : (
-                <span className={`text-xl font-black ${currentAccent.textClass}`}>
-                  {channelName.charAt(0).toUpperCase()}
-                </span>
-              )}
+              <SmartThumbnail
+                src={channelData?.avatar}
+                alt={channelName}
+                variant="avatar"
+                fallbackLabel={channelName}
+                containerClassName="w-full h-full"
+                className="w-full h-full object-cover"
+                loading="eager"
+              />
             </div>
             <div className="min-w-0">
               <h2 className={`text-lg font-bold tracking-tight flex items-center gap-1.5 truncate ${titleText}`}>
@@ -205,7 +208,16 @@ export const ChannelModal: React.FC<ChannelModalProps> = ({ channelName, isOpen,
                     isLight ? 'border-slate-900/10' : 'border-white/10'
                   }`}
                 >
-                  <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
+                  <SmartThumbnail
+                    src={track.thumbnail}
+                    highResSrc={track.highResThumbnail}
+                    videoId={track.id}
+                    alt={track.title}
+                    fallbackLabel={track.artist}
+                    size="small"
+                    containerClassName="w-full h-full"
+                    className="w-full h-full object-cover"
+                  />
                   <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                     <Play className="w-5 h-5 text-white fill-white" />
                   </div>

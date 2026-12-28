@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { useAudio } from '../../context/AudioContext';
+import { useAudio, usePlaybackTime } from '../../context/AudioContext';
 import {
   getIosNativePlayerHandler,
   isCapacitorNative,
@@ -121,9 +121,8 @@ export const HiddenYouTubeEngine: React.FC = () => {
     previousTrack,
     seek,
     videoSlotRect,
-    currentTime,
-    duration,
   } = useAudio();
+  const { currentTime, duration } = usePlaybackTime();
 
   const isNative = isCapacitorNative();
   const isIosNative = isNative && isIosDevice();

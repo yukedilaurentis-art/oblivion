@@ -5,6 +5,7 @@ import { SearchFilters, SearchFilterType, SearchSortOption, Track } from '../../
 import { searchYouTubePaginated, fetchYouTubePlaylistTracks } from '../../utils/youtube';
 import { VoiceSearchModal } from '../modals/VoiceSearchModal';
 import { FixedScreenHeader } from '../navigation/FixedScreenHeader';
+import { SmartThumbnail } from '../common/SmartThumbnail';
 import {
   Search,
   X,
@@ -15,7 +16,6 @@ import {
   ArrowUp,
   SlidersHorizontal,
   ListMusic,
-  User,
 } from 'lucide-react';
 
 interface SearchScreenProps {
@@ -92,7 +92,7 @@ function dedupeById(list: Track[]): Track[] {
   return out;
 }
 
-export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) => {
+const SearchScreenInner: React.FC<SearchScreenProps> = ({ isActive = true }) => {
   const {
     searchQuery,
     setSearchQuery,
@@ -673,7 +673,7 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
   );
 
   return (
-    <div className="pb-36 pt-[calc(5.25rem+env(safe-area-inset-top))] px-4 max-w-lg mx-auto space-y-5 select-none">
+    <div className="w-full pb-36 pt-[calc(5.25rem+env(safe-area-inset-top))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 space-y-5 select-none">
       <FixedScreenHeader title="Pesquisar" isLight={isLight} isActive={isActive} />
 
       {/* Unified Search Bar */}
@@ -705,12 +705,10 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
               <button
                 type="button"
                 onClick={handleVoiceToggle}
-                className={`p-2 rounded-xl transition-all ${
+                className={`p-2 rounded-full transition-all active:scale-95 ${
                   isVoiceListening
                     ? 'bg-rose-500 text-white animate-pulse shadow-md'
-                    : isLight
-                    ? 'bg-slate-900/5 hover:bg-slate-900/10 text-slate-700'
-                    : 'bg-white/10 hover:bg-white/20 text-zinc-200'
+                    : 'liquid-glass-btn'
                 }`}
                 title={isVoiceListening ? 'Parar escuta' : 'Pesquisa por voz'}
                 aria-label={isVoiceListening ? 'Parar escuta' : 'Pesquisa por voz'}
@@ -721,7 +719,7 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
             <button
               type="submit"
               disabled={!searchQuery.trim()}
-              className={`p-2 rounded-xl transition-all active:scale-95 disabled:opacity-40 ${currentAccent.bgClass} text-white shadow-sm`}
+              className="liquid-glass-btn-active p-2 rounded-full transition-all active:scale-95 disabled:opacity-40"
               title="Buscar"
               aria-label="Buscar"
             >
@@ -747,11 +745,7 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
               key={`sug-${item}`}
               type="button"
               onClick={() => handleSuggestionClick(item)}
-              className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all ${
-                isLight
-                  ? 'bg-white/60 border-slate-900/10 text-slate-600 hover:text-slate-900'
-                  : 'bg-white/[0.06] border-white/10 text-zinc-400 hover:text-white'
-              }`}
+              className="liquid-glass-btn px-3.5 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all active:scale-95"
             >
               {item}
             </button>
@@ -820,12 +814,10 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
               onClick={handleOpenFilterModal}
               aria-label="Filtros da pesquisa"
               title="Filtros"
-              className={`relative p-2 rounded-xl border transition-all active:scale-95 ${
+              className={`relative p-2 rounded-full transition-all active:scale-95 ${
                 hasActiveFilters
-                  ? `${currentAccent.bgClass} text-white border-transparent shadow-sm`
-                  : isLight
-                  ? 'bg-white/70 border-slate-900/10 text-slate-700 hover:bg-white'
-                  : 'bg-white/[0.06] border-white/10 text-zinc-300 hover:bg-white/[0.12]'
+                  ? 'liquid-glass-btn-active'
+                  : 'liquid-glass-btn'
               }`}
             >
               <SlidersHorizontal className="w-4 h-4" />
@@ -833,8 +825,8 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
           </div>
 
           {isSearching ? (
-            <div className="space-y-2.5">
-              {[1, 2, 3, 4, 5].map((n) => renderSkeletonCard(`init-sk-${n}`))}
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+              {[1, 2, 3, 4, 5, 6].map((n) => renderSkeletonCard(`init-sk-${n}`))}
             </div>
           ) : searchError ? (
             <div className="text-center py-12 space-y-3 glass-panel rounded-3xl p-6">
@@ -849,7 +841,8 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
               </button>
             </div>
           ) : searchResults.length > 0 ? (
-            <div className="space-y-2.5">
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
               {searchResults.map((track) => {
                 const isChannel = track.itemType === 'channel';
                 const isPlaylist = track.itemType === 'playlist';
@@ -869,7 +862,7 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
                   <div
                     key={track.id}
                     onClick={() => void handleResultCardClick(track)}
-                    className={`group flex items-start gap-3 p-3 rounded-2xl glass-panel cursor-pointer transition-colors ${cardHover} ${
+                    className={`cv-auto group flex items-start gap-3 p-3 rounded-2xl glass-panel cursor-pointer transition-colors ${cardHover} ${
                       loadingPlaylistId && loadingPlaylistId === track.playlistId ? 'opacity-70' : ''
                     }`}
                   >
@@ -879,17 +872,14 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
                           isLight ? 'bg-slate-200 border-slate-900/10' : 'bg-white/10 border-white/15'
                         }`}
                       >
-                        {track.thumbnail ? (
-                          <img
-                            src={track.thumbnail}
-                            alt={track.title}
-                            loading="lazy"
-                            decoding="async"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <User className={`w-6 h-6 ${mutedText}`} />
-                        )}
+                        <SmartThumbnail
+                          src={track.thumbnail}
+                          alt={track.title}
+                          variant="avatar"
+                          fallbackLabel={track.title}
+                          loading="lazy"
+                          className="w-full h-full object-cover"
+                        />
                       </div>
                     ) : (
                       <div
@@ -897,15 +887,14 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
                           isLight ? 'bg-slate-900/5 border-slate-900/10' : 'bg-white/5 border-white/10'
                         }`}
                       >
-                        {track.thumbnail ? (
-                          <img
-                            src={track.thumbnail}
-                            alt={track.title}
-                            loading="lazy"
-                            decoding="async"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : null}
+                        <SmartThumbnail
+                          src={track.thumbnail}
+                          highResSrc={track.highResThumbnail}
+                          videoId={isPlaylist ? undefined : track.id}
+                          alt={track.title}
+                          loading="lazy"
+                          className="w-full h-full object-cover"
+                        />
                         <div className="absolute inset-0 bg-black/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                           {isPlaylist ? (
                             <ListMusic className="w-5 h-5 text-white" />
@@ -972,9 +961,11 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
                 );
               })}
 
+              </div>
+
               {/* Loading skeletons for next page */}
               {isLoadingMore && (
-                <div className="space-y-2.5 pt-0.5">
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 pt-0.5">
                   {[1, 2, 3].map((n) => renderSkeletonCard(`more-sk-${n}`))}
                 </div>
               )}
@@ -985,11 +976,7 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
                   <button
                     type="button"
                     onClick={() => void loadMoreResults()}
-                    className={`px-4 py-2 rounded-xl text-xs font-semibold border transition-all active:scale-95 ${
-                      isLight
-                        ? 'bg-white/70 border-slate-900/15 text-slate-700 hover:bg-white'
-                        : 'bg-white/[0.06] border-white/15 text-zinc-200 hover:bg-white/[0.12]'
-                    }`}
+                    className="liquid-glass-btn px-4 py-2 rounded-full text-xs font-semibold transition-all active:scale-95"
                   >
                     Tentar de novo
                   </button>
@@ -1182,3 +1169,5 @@ export const SearchScreen: React.FC<SearchScreenProps> = ({ isActive = true }) =
     </div>
   );
 };
+
+export const SearchScreen = React.memo(SearchScreenInner);

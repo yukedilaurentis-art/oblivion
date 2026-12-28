@@ -13,6 +13,7 @@ import {
 import { useAudio } from '../../context/AudioContext';
 import { DEFAULT_IMAGE_POSITION } from '../../services/firebase';
 import { Playlist } from '../../types/player';
+import { SmartThumbnail } from '../common/SmartThumbnail';
 
 interface ProfileViewProps {
   onBack: () => void;
@@ -120,7 +121,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onBack, onEdit }) => {
         </div>
 
         {/* Overlapping Circular Avatar */}
-        <div className="max-w-2xl mx-auto px-4 sm:px-6">
+        <div className="w-full pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8">
           <div className="relative -mt-12 flex items-end justify-between">
             <div
               className={`w-24 h-24 rounded-full overflow-hidden border-4 flex items-center justify-center shrink-0 shadow-xl ${
@@ -213,7 +214,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onBack, onEdit }) => {
                   Nenhuma playlist
                 </div>
               ) : (
-                <div className="space-y-2.5">
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
                   {playlists.map((pl) => (
                     <div
                       key={pl.id}
@@ -248,18 +249,22 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onBack, onEdit }) => {
                   Sem histórico
                 </div>
               ) : (
-                <div className="space-y-2.5">
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
                   {deduplicatedHistory.map((item) => (
                     <div
                       key={item.track.id}
                       onClick={() => playTrack(item.track, deduplicatedHistory.map((h) => h.track))}
-                      className={`flex items-center gap-3 p-2.5 rounded-2xl border cursor-pointer ${cardBg}`}
+                      className={`cv-auto flex items-center gap-3 p-2.5 rounded-2xl border cursor-pointer ${cardBg}`}
                     >
-                      <img
+                      <SmartThumbnail
                         src={item.track.thumbnail}
+                        highResSrc={item.track.highResThumbnail}
+                        videoId={item.track.id}
                         alt={item.track.title}
-                        referrerPolicy="no-referrer"
-                        className="w-16 aspect-video rounded-xl object-cover shrink-0"
+                        fallbackLabel={item.track.artist}
+                        size="small"
+                        containerClassName="w-16 aspect-video rounded-xl shrink-0"
+                        className="w-full h-full object-cover"
                       />
                       <div className="min-w-0 flex-1">
                         <p className={`text-xs font-bold truncate ${titleText}`}>{item.track.title}</p>

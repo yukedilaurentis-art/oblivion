@@ -5,6 +5,7 @@ import { HomeSection, Track } from '../../types/player';
 import { searchYouTubeOnline } from '../../utils/youtube';
 import { isCapacitorNative } from '../../utils/native';
 import { OblivionIcon } from '../common/OblivionIcon';
+import { SmartThumbnail, prefetchThumbnails } from '../common/SmartThumbnail';
 import {
   Play,
   Pause,
@@ -69,7 +70,7 @@ interface HomeScreenProps {
   isActive?: boolean;
 }
 
-export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
+const HomeScreenInner: React.FC<HomeScreenProps> = ({ isActive = true }) => {
   const {
     currentTrack,
     isPlaying,
@@ -347,9 +348,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
     } catch {
       // ignore
     }
-    if (!hasCache) setIsLoading(true);
-    loadRecommendations(false);
-    fetchRecommendedLatest(false);
+    if (!hasCache) {
+      setIsLoading(true);
+      loadRecommendations(false);
+      fetchRecommendedLatest(false);
+    } else {
+      setIsLoading(false);
+    }
   }, [cacheKey, loadRecommendations, fetchRecommendedLatest]);
 
   // YouTube-style collapsible header on HomeScreen only
@@ -382,7 +387,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
     return () => window.removeEventListener('scroll', onScroll);
   }, [isActive]);
 
-  // Manual refresh (button on Home header or tapping active Início tab)
+  // Manual refresh ONLY when tapping the Refresh button on Home header
   useEffect(() => {
     const onRefresh = () => {
       setHeaderVisible(true);
@@ -390,8 +395,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
       loadRecommendations(true);
       fetchRecommendedLatest(true);
     };
+    const onScrollTop = () => {
+      setHeaderVisible(true);
+    };
     window.addEventListener('oblivion-refresh-home', onRefresh);
-    return () => window.removeEventListener('oblivion-refresh-home', onRefresh);
+    window.addEventListener('oblivion-home-scroll-top', onScrollTop);
+    return () => {
+      window.removeEventListener('oblivion-refresh-home', onRefresh);
+      window.removeEventListener('oblivion-home-scroll-top', onScrollTop);
+    };
   }, [loadRecommendations, fetchRecommendedLatest]);
 
   // Continuous loading observer for "Outros"
@@ -440,21 +452,41 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
     recommendedLatest || forYouTracks[0] || fromChannelsTracks[0] || null;
   const isHeroPlaying = Boolean(heroTrack && currentTrack?.id === heroTrack.id && isPlaying);
 
+  // Intelligently prefetch upcoming covers for Para você, Dos seus canais & Outros during idle time
+  useEffect(() => {
+    if (!isActive) return;
+    const queue = [
+      ...forYouTracks.slice(4),
+      ...fromChannelsTracks.slice(4),
+      ...outrosVideos.slice(0, 8),
+      ...categorySections.flatMap((s) => s.videos.slice(0, 4)),
+    ];
+    if (queue.length === 0) return;
+
+    const run = () => prefetchThumbnails(queue, 'medium');
+    const win = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(run, { timeout: 1200 });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(run, 250);
+    return () => window.clearTimeout(timer);
+  }, [isActive, forYouTracks, fromChannelsTracks, outrosVideos, categorySections]);
+
   const isLight = themeSettings.mode === 'light';
   const titleText = isLight ? 'text-slate-900' : 'text-white';
-  const secondaryText = isLight ? 'text-slate-600' : 'text-zinc-300';
   const mutedText = isLight ? 'text-slate-500' : 'text-zinc-400';
   const skeletonBg = isLight ? 'bg-slate-900/10' : 'bg-white/10';
   const skeletonSoft = isLight ? 'bg-slate-900/5' : 'bg-white/5';
-  const chipInactive = isLight
-    ? 'bg-white/60 border-slate-900/10 text-slate-600 hover:text-slate-900'
-    : 'bg-white/[0.06] border-white/10 text-zinc-400 hover:text-white';
 
-  const renderTrackCard = (track: Track, list: Track[], keyPrefix: string, wide = false) => (
+  const renderTrackCard = (track: Track, list: Track[], keyPrefix: string, wide = false, priority = false) => (
     <div
       key={`${keyPrefix}-${track.id}`}
       className={`${
-        wide ? 'w-full' : 'w-56 shrink-0'
+        wide ? 'w-full cv-auto' : 'w-56 sm:w-64 shrink-0'
       } p-2.5 rounded-3xl glass-panel space-y-2.5 transition-transform hover:scale-[1.01]`}
     >
       <div
@@ -463,15 +495,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
           isLight ? 'border-slate-900/10' : 'border-white/10'
         }`}
       >
-        <img
-          src={track.highResThumbnail || track.thumbnail}
+        <SmartThumbnail
+          src={track.thumbnail}
+          highResSrc={track.highResThumbnail}
+          videoId={track.id}
           alt={track.title}
-          loading="lazy"
-          decoding="async"
-          onError={(e) => {
-            const img = e.currentTarget;
-            if (img.src !== track.thumbnail) img.src = track.thumbnail;
-          }}
+          size="medium"
+          priority={priority}
+          loading={priority ? 'eager' : 'lazy'}
           className="w-full h-full object-cover"
         />
         {wide && track.isLive ? (
@@ -521,7 +552,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
   );
 
   return (
-    <div className="pb-36 pt-[calc(8.25rem+env(safe-area-inset-top))] px-4 max-w-lg mx-auto space-y-6 select-none">
+    <div className="w-full pb-36 pt-[calc(8.25rem+env(safe-area-inset-top))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 space-y-6 select-none">
       {/* Home-only Collapsible Header with the exact same iOS blur gradient layer (no divider line) */}
       {isActive && createPortal(
         <header
@@ -531,7 +562,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
             transform: headerVisible ? 'translateY(0)' : 'translateY(-100%)',
           }}
         >
-          <div className="app-fixed-header-inner max-w-lg mx-auto px-4 space-y-3">
+          <div className="app-fixed-header-inner w-full pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 space-y-3">
             <div className="flex items-center justify-between">
               <div className="app-fixed-header-item flex items-center gap-3">
                 <OblivionIcon size={26} />
@@ -544,7 +575,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
                 type="button"
                 onClick={() => window.dispatchEvent(new CustomEvent('oblivion-refresh-home'))}
                 aria-label="Atualizar"
-                className={`app-fixed-header-item min-w-[44px] min-h-[44px] rounded-2xl glass-panel flex items-center justify-center transition-transform active:scale-90 ${secondaryText}`}
+                className="app-fixed-header-item liquid-glass-btn min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center transition-transform active:scale-90"
               >
                 <RefreshCw className={`w-4 h-4 ${isRefreshingManual ? 'animate-spin' : ''}`} />
               </button>
@@ -558,10 +589,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
                   setSelectedFilter('all');
                   setHeaderVisible(true);
                 }}
-                className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all ${
-                  selectedFilter === 'all'
-                    ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
-                    : chipInactive
+                className={`px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all active:scale-95 ${
+                  selectedFilter === 'all' ? 'liquid-glass-btn-active' : 'liquid-glass-btn'
                 }`}
               >
                 Todos
@@ -572,10 +601,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
                   setSelectedFilter('forYou');
                   setHeaderVisible(true);
                 }}
-                className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all ${
-                  selectedFilter === 'forYou'
-                    ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
-                    : chipInactive
+                className={`px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all active:scale-95 ${
+                  selectedFilter === 'forYou' ? 'liquid-glass-btn-active' : 'liquid-glass-btn'
                 }`}
               >
                 Para você
@@ -586,10 +613,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
                   setSelectedFilter('fromChannels');
                   setHeaderVisible(true);
                 }}
-                className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all ${
-                  selectedFilter === 'fromChannels'
-                    ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
-                    : chipInactive
+                className={`px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all active:scale-95 ${
+                  selectedFilter === 'fromChannels' ? 'liquid-glass-btn-active' : 'liquid-glass-btn'
                 }`}
               >
                 Dos seus canais
@@ -600,10 +625,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
                   setSelectedFilter('live');
                   setHeaderVisible(true);
                 }}
-                className={`px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition-all ${
-                  selectedFilter === 'live'
-                    ? `${currentAccent.bgClass} text-white border-transparent shadow-md`
-                    : chipInactive
+                className={`px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all active:scale-95 ${
+                  selectedFilter === 'live' ? 'liquid-glass-btn-active' : 'liquid-glass-btn'
                 }`}
               >
                 Ao vivo
@@ -642,11 +665,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
                   isLight ? 'border-slate-900/10' : 'border-white/10'
                 }`}
               >
-                <img
+                <SmartThumbnail
                   src={heroTrack.thumbnail}
+                  highResSrc={heroTrack.highResThumbnail}
+                  videoId={heroTrack.id}
                   alt={heroTrack.title}
-                  loading="lazy"
-                  decoding="async"
+                  size="small"
+                  priority
+                  loading="eager"
                   className="w-full h-full object-cover"
                 />
                 <button
@@ -709,7 +735,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
                   playTrack(heroTrack, [heroTrack, ...forYouTracks]);
                 }
               }}
-              className={`px-4 py-2.5 rounded-2xl font-bold text-xs text-white ${currentAccent.bgClass} shadow-lg shrink-0 transition-transform active:scale-95`}
+              className="liquid-glass-btn-active px-4 py-2.5 rounded-full font-bold text-xs shrink-0 transition-transform active:scale-95"
             >
               {isHeroPlaying ? 'Tocando' : 'Ouvir'}
             </button>
@@ -724,8 +750,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
             <Sparkles className={`w-4 h-4 ${currentAccent.textClass}`} />
             Para você
           </h2>
-          <div className="space-y-3">
-            {forYouTracks.map((track) => renderTrackCard(track, forYouTracks, 'fy-list', true))}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+            {forYouTracks.map((track, idx) => renderTrackCard(track, forYouTracks, 'fy-list', true, idx < 6))}
           </div>
         </section>
       )}
@@ -737,9 +763,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
             <Radio className={`w-4 h-4 ${currentAccent.textClass}`} />
             Dos seus canais
           </h2>
-          <div className="space-y-3">
-            {fromChannelsTracks.map((track) =>
-              renderTrackCard(track, fromChannelsTracks, 'ch-list', true)
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+            {fromChannelsTracks.map((track, idx) =>
+              renderTrackCard(track, fromChannelsTracks, 'ch-list', true, idx < 6)
             )}
           </div>
         </section>
@@ -753,8 +779,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
             Ao vivo
           </h2>
           {isLoading && liveTracks.length === 0 ? (
-            <div className="space-y-3">
-              {[1, 2].map((i) => (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+              {[1, 2, 3, 4].map((i) => (
                 <div key={`sk-live-${i}`} className="p-2.5 rounded-3xl glass-panel space-y-2.5 animate-pulse">
                   <div className={`w-full aspect-video rounded-2xl ${skeletonBg}`} />
                   <div className={`h-3.5 w-3/4 rounded ${skeletonBg}`} />
@@ -762,9 +788,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
               ))}
             </div>
           ) : liveTracks.length > 0 ? (
-            <div className="space-y-3">
-              {liveTracks.map((track) =>
-                renderTrackCard(track, liveTracks, 'live-list', true)
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+              {liveTracks.map((track, idx) =>
+                renderTrackCard(track, liveTracks, 'live-list', true, idx < 6)
               )}
             </div>
           ) : (
@@ -800,7 +826,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
                       </div>
                     </div>
                   ))
-                : forYouTracks.map((track) => renderTrackCard(track, forYouTracks, 'fy'))}
+                : forYouTracks.map((track, idx) => renderTrackCard(track, forYouTracks, 'fy', false, idx < 5))}
             </div>
           </section>
 
@@ -823,8 +849,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
                         <div className={`h-3 w-4/5 rounded ${skeletonBg}`} />
                       </div>
                     ))
-                  : fromChannelsTracks.map((track) =>
-                      renderTrackCard(track, fromChannelsTracks, 'ch')
+                  : fromChannelsTracks.map((track, idx) =>
+                      renderTrackCard(track, fromChannelsTracks, 'ch', false, idx < 5)
                     )}
               </div>
             </section>
@@ -868,7 +894,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
               Outros
             </h2>
 
-            <div className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
               {outrosVideos.map((track) =>
                 renderTrackCard(track, outrosVideos, 'outros', true)
               )}
@@ -888,3 +914,5 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({ isActive = true }) => {
     </div>
   );
 };
+
+export const HomeScreen = React.memo(HomeScreenInner);

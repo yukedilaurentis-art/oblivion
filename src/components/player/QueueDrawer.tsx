@@ -1,6 +1,7 @@
 import React from 'react';
 import { useAudio } from '../../context/AudioContext';
 import { ListMusic, X, Trash2, Volume2, MoveUp, MoveDown } from 'lucide-react';
+import { SmartThumbnail } from '../common/SmartThumbnail';
 
 interface QueueDrawerProps {
   isOpen: boolean;
@@ -104,7 +105,16 @@ export const QueueDrawer: React.FC<QueueDrawerProps> = ({ isOpen, onClose }) => 
                     onClick={() => playTrack(track, queue)}
                   >
                     <div className="relative w-20 aspect-video rounded-xl overflow-hidden shrink-0">
-                      <img src={track.thumbnail} alt={track.title} className="w-full h-full object-cover" />
+                      <SmartThumbnail
+                        src={track.thumbnail}
+                        highResSrc={track.highResThumbnail}
+                        videoId={track.id}
+                        alt={track.title}
+                        fallbackLabel={track.artist}
+                        size="small"
+                        containerClassName="w-full h-full"
+                        className="w-full h-full object-cover"
+                      />
                       {isNowPlaying && (
                         <div className="absolute inset-0 bg-black/55 flex items-center justify-center">
                           <Volume2 className={`w-5 h-5 ${currentAccent.textClass} animate-pulse`} />

@@ -1,19 +1,41 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AudioProvider, useAudio } from './context/AudioContext';
 import { HiddenYouTubeEngine } from './components/player/HiddenYouTubeEngine';
 import { MiniPlayer } from './components/player/MiniPlayer';
 import { FullPlayerModal } from './components/player/FullPlayerModal';
 import { BottomNav } from './components/navigation/BottomNav';
 import { HomeScreen } from './components/home/HomeScreen';
-import { SearchScreen } from './components/search/SearchScreen';
-import { LibraryScreen } from './components/library/LibraryScreen';
-import { SettingsScreen } from './components/settings/SettingsScreen';
+
+const loadSearchScreen = () => import('./components/search/SearchScreen');
+const loadLibraryScreen = () => import('./components/library/LibraryScreen');
+const loadSettingsScreen = () => import('./components/settings/SettingsScreen');
+
+const SearchScreen = React.lazy(() =>
+  loadSearchScreen().then((m) => ({ default: m.SearchScreen }))
+);
+const LibraryScreen = React.lazy(() =>
+  loadLibraryScreen().then((m) => ({ default: m.LibraryScreen }))
+);
+const SettingsScreen = React.lazy(() =>
+  loadSettingsScreen().then((m) => ({ default: m.SettingsScreen }))
+);
 
 type TabKey = 'home' | 'search' | 'library' | 'settings';
 
+const TabLoadingFallback: React.FC = () => (
+  <div className="min-h-[60vh] w-full flex items-center justify-center pt-[calc(5.25rem+env(safe-area-inset-top))]">
+    <div
+      className="w-6 h-6 rounded-full border-2 border-white/20 border-t-white/80 animate-spin"
+      aria-label="Carregando"
+    />
+  </div>
+);
+
 const MainContent: React.FC = () => {
-  const { activeTab, themeSettings, currentAccent } = useAudio();
+  const { activeTab, themeSettings } = useAudio();
   const isLight = themeSettings.mode === 'light';
+  const isPureAmoled = themeSettings.mode === 'amoled_black' || themeSettings.mode === 'dark';
+  const isAmoledPro = !isLight && !isPureAmoled;
 
   const [mountedTabs, setMountedTabs] = useState<Record<TabKey, boolean>>({
     home: activeTab === 'home',
@@ -33,6 +55,25 @@ const MainContent: React.FC = () => {
     const tab = activeTab as TabKey;
     setMountedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
   }, [activeTab]);
+
+  // Idle-prefetch secondary tab bundles so the first switch feels instant
+  useEffect(() => {
+    const prefetch = () => {
+      void loadSearchScreen();
+      void loadLibraryScreen();
+      void loadSettingsScreen();
+    };
+    const win = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(prefetch, { timeout: 2200 });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(prefetch, 900);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     const onScroll = () => {
@@ -72,46 +113,71 @@ const MainContent: React.FC = () => {
 
   return (
     <main
-      className={`relative min-h-screen font-sans antialiased selection:bg-violet-500 selection:text-white pb-[calc(6.75rem+env(safe-area-inset-bottom))] transition-colors duration-200 ${
+      className={`relative w-full min-h-screen font-sans antialiased selection:bg-violet-500 selection:text-white pb-[calc(6.75rem+env(safe-area-inset-bottom))] transition-colors duration-200 ${
         isLight ? 'text-slate-900' : 'text-white'
       }`}
     >
-      {/* Subtle fast ambient glow backdrop */}
-      <div className="fixed inset-0 pointer-events-none overflow-hidden -z-10">
-        <div
-          className={`absolute -top-28 -left-24 w-72 h-72 rounded-full blur-3xl ${currentAccent.bgClass} ${
-            isLight ? 'opacity-[0.12]' : 'opacity-[0.16]'
-          }`}
-        />
-        <div
-          className={`absolute top-1/3 -right-24 w-64 h-64 rounded-full blur-3xl ${currentAccent.bgClass} ${
-            isLight ? 'opacity-[0.08]' : 'opacity-[0.11]'
-          }`}
-        />
-      </div>
+      {/* Dedicated base background layer guaranteeing full-viewport coverage in every mode */}
+      <div
+        className="fixed inset-0 z-0 pointer-events-none transition-colors duration-300"
+        style={{
+          backgroundColor: isLight ? '#f4f6fa' : '#000000',
+        }}
+        aria-hidden="true"
+      />
 
-      {/* Background / Repositionable Playback Engine (background logic preserved) */}
+      {/* AMOLED Pro: pure #000000 base with soft diffuse diagonal ambient blurs tinted dynamically by var(--accent-rgb) */}
+      {isAmoledPro && (
+        <div className="amoled-ambient-layer" aria-hidden="true">
+          <div className="amoled-glow amoled-glow-top-right" />
+          <div className="amoled-glow amoled-glow-mid-left" />
+          <div className="amoled-glow amoled-glow-bottom-right" />
+          <div className="amoled-grain" />
+        </div>
+      )}
+
+      {/* Light mode: subtle ambient accent tint (AMOLED stays pure #000000 with NO colored blur blobs) */}
+      {isLight && (
+        <div className="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
+          <div
+            className="absolute -top-32 -left-28 w-[58vw] max-w-[540px] aspect-square rounded-full blur-[120px] opacity-[0.12] transition-colors duration-500"
+            style={{ backgroundColor: 'var(--accent)' }}
+          />
+          <div
+            className="absolute bottom-[8%] -right-28 w-[54vw] max-w-[500px] aspect-square rounded-full blur-[130px] opacity-[0.08] transition-colors duration-500"
+            style={{ backgroundColor: 'var(--accent)' }}
+          />
+        </div>
+      )}
+
+      {/* Single Persistent Playback Engine (never recreated/moved across tabs or modes) */}
       <HiddenYouTubeEngine />
 
-      {/* Kept-alive Screen Views (lazy-mounted on first visit, hidden via CSS when inactive) */}
+      {/* Kept-alive Screen Views (code-split & lazy-mounted on first visit, hidden via CSS when inactive) */}
       {(mountedTabs.home || activeTab === 'home') && (
-        <div className={activeTab === 'home' ? 'block tab-panel-active' : 'hidden'}>
+        <div className={activeTab === 'home' ? 'relative z-[1] block w-full tab-panel-active' : 'hidden'}>
           <HomeScreen isActive={activeTab === 'home'} />
         </div>
       )}
       {(mountedTabs.search || activeTab === 'search') && (
-        <div className={activeTab === 'search' ? 'block tab-panel-active' : 'hidden'}>
-          <SearchScreen isActive={activeTab === 'search'} />
+        <div className={activeTab === 'search' ? 'relative z-[1] block w-full tab-panel-active' : 'hidden'}>
+          <Suspense fallback={<TabLoadingFallback />}>
+            <SearchScreen isActive={activeTab === 'search'} />
+          </Suspense>
         </div>
       )}
       {(mountedTabs.library || activeTab === 'library') && (
-        <div className={activeTab === 'library' ? 'block tab-panel-active' : 'hidden'}>
-          <LibraryScreen isActive={activeTab === 'library'} />
+        <div className={activeTab === 'library' ? 'relative z-[1] block w-full tab-panel-active' : 'hidden'}>
+          <Suspense fallback={<TabLoadingFallback />}>
+            <LibraryScreen isActive={activeTab === 'library'} />
+          </Suspense>
         </div>
       )}
       {(mountedTabs.settings || activeTab === 'settings') && (
-        <div className={activeTab === 'settings' ? 'block tab-panel-active' : 'hidden'}>
-          <SettingsScreen isActive={activeTab === 'settings'} />
+        <div className={activeTab === 'settings' ? 'relative z-[1] block w-full tab-panel-active' : 'hidden'}>
+          <Suspense fallback={<TabLoadingFallback />}>
+            <SettingsScreen isActive={activeTab === 'settings'} />
+          </Suspense>
         </div>
       )}
 
@@ -129,7 +195,7 @@ const MainContent: React.FC = () => {
       {/* Full Player Modal */}
       <FullPlayerModal />
 
-      {/* Navigation */}
+      {/* Icon-Only Liquid Glass Navigation */}
       <BottomNav />
     </main>
   );

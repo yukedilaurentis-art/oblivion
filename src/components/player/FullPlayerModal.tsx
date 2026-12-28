@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useAudio } from '../../context/AudioContext';
+import { useAudio, usePlaybackTime } from '../../context/AudioContext';
+import { SmartThumbnail } from '../common/SmartThumbnail';
 import { formatTime, searchYouTubeOnline } from '../../utils/youtube';
 import {
   getIosNativePlayerHandler,
@@ -47,8 +48,6 @@ export const FullPlayerModal: React.FC = () => {
     setVideoSlotRect,
     currentTrack,
     isPlaying,
-    currentTime,
-    duration,
     playbackRate,
     setPlaybackRate,
     queue,
@@ -66,6 +65,7 @@ export const FullPlayerModal: React.FC = () => {
     isAutoplayMuted,
     unmuteAutoplay,
   } = useAudio();
+  const { currentTime, duration } = usePlaybackTime();
 
   const isLight = themeSettings.mode === 'light';
   const [hasIosBridge, setHasIosBridge] = useState<boolean>(() => Boolean(getIosNativePlayerHandler()));
@@ -698,18 +698,23 @@ export const FullPlayerModal: React.FC = () => {
         style={{
           transformOrigin: 'center bottom',
           touchAction: 'pan-y',
+          backgroundColor: isLight ? undefined : '#000000',
         }}
         className={`oblivion-sheet relative z-10 h-[100dvh] overflow-hidden select-none shadow-2xl ${
-          isLight ? 'bg-slate-50 text-slate-900' : 'bg-black text-white'
+          isLight ? 'bg-slate-50 text-slate-900' : 'text-white'
         }`}
       >
-        {/* Subtle Accent Ambient Glow */}
-        <div
-          className="fixed top-0 left-1/2 -translate-x-1/2 w-[360px] h-[220px] blur-[110px] opacity-20 pointer-events-none"
-          style={{ backgroundColor: 'var(--accent)' }}
-        />
+        {/* AMOLED Pro ambient illumination (zero colored blurs in pure AMOLED mode) */}
+        {!isLight && themeSettings.mode !== 'amoled_black' && themeSettings.mode !== 'dark' && (
+          <div className="amoled-ambient-layer is-local" aria-hidden="true">
+            <div className="amoled-glow amoled-glow-top-right" />
+            <div className="amoled-glow amoled-glow-mid-left" />
+            <div className="amoled-glow amoled-glow-bottom-right" />
+            <div className="amoled-grain" />
+          </div>
+        )}
 
-        <div className="relative z-10 h-full max-w-lg mx-auto w-full flex flex-col px-4 sm:px-6 pt-[calc(env(safe-area-inset-top,0px)+0.85rem)] pb-[calc(env(safe-area-inset-bottom,0px)+1rem)]">
+        <div className="relative z-10 h-full w-full flex flex-col pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] sm:px-6 lg:px-10 pt-[calc(env(safe-area-inset-top,0px)+0.85rem)] pb-[calc(env(safe-area-inset-bottom,0px)+1rem)]">
           {/* Subtle iOS drag-to-minimize grabber handle */}
           <div className="flex justify-center pb-2 pt-0.5 shrink-0" aria-hidden="true">
             <span
@@ -725,27 +730,22 @@ export const FullPlayerModal: React.FC = () => {
               type="button"
               onClick={() => setIsFullPlayerOpen(false)}
               aria-label="Voltar"
-              className={`w-10 h-10 rounded-full flex items-center justify-center border active:scale-95 transition-transform shrink-0 ${
-                isLight
-                  ? 'bg-white border-black/10 text-slate-800'
-                  : 'bg-zinc-900/80 border-white/10 text-zinc-200'
-              }`}
+              className="liquid-glass-btn w-10 h-10 rounded-full flex items-center justify-center active:scale-95 transition-transform shrink-0"
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
 
-          <div
-            className={`flex items-center p-0.5 rounded-full border shrink-0 ${
-              isLight ? 'bg-zinc-200/80 border-black/10' : 'bg-zinc-950/90 border-white/10'
-            }`}
-          >
+          <div className="liquid-glass flex items-center p-0.5 rounded-full shrink-0">
             <button
               type="button"
               onClick={() => setIsVideoModeActive(false)}
-              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors ${
-                !isVideoModeActive ? 'text-white' : isLight ? 'text-slate-600' : 'text-zinc-400'
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all ${
+                !isVideoModeActive
+                  ? 'liquid-glass-btn-active'
+                  : isLight
+                  ? 'text-neutral-600'
+                  : 'text-neutral-300'
               }`}
-              style={!isVideoModeActive ? { backgroundColor: 'var(--accent)' } : undefined}
             >
               <Headphones className="w-3.5 h-3.5" />
               <span>Áudio</span>
@@ -753,10 +753,13 @@ export const FullPlayerModal: React.FC = () => {
             <button
               type="button"
               onClick={() => setIsVideoModeActive(true)}
-              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors ${
-                isVideoModeActive ? 'text-white' : isLight ? 'text-slate-600' : 'text-zinc-400'
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all ${
+                isVideoModeActive
+                  ? 'liquid-glass-btn-active'
+                  : isLight
+                  ? 'text-neutral-600'
+                  : 'text-neutral-300'
               }`}
-              style={isVideoModeActive ? { backgroundColor: 'var(--accent)' } : undefined}
             >
               <Tv className="w-3.5 h-3.5" />
               <span>Vídeo</span>
@@ -767,11 +770,7 @@ export const FullPlayerModal: React.FC = () => {
             type="button"
             onClick={() => setShowMoreMenu(true)}
             aria-label="Opções"
-            className={`w-10 h-10 rounded-full flex items-center justify-center border relative shrink-0 ${
-              isLight
-                ? 'bg-white border-black/10 text-slate-800'
-                : 'bg-zinc-900/80 border-white/10 text-zinc-200'
-            }`}
+            className="liquid-glass-btn w-10 h-10 rounded-full flex items-center justify-center relative shrink-0 active:scale-95 transition-transform"
           >
             <MoreHorizontal className="w-5 h-5" />
             {sleepTimerMinutes !== null && (
@@ -788,21 +787,21 @@ export const FullPlayerModal: React.FC = () => {
           <div
             ref={videoSlotRef}
             id="app-media-stage"
-            className={`w-full aspect-video max-h-full rounded-3xl overflow-hidden relative bg-zinc-950 border shadow-2xl shrink-0 ${
+            className={`w-full max-w-3xl aspect-video max-h-full rounded-3xl overflow-hidden relative bg-zinc-950 border shadow-2xl shrink-0 ${
               isLight ? 'border-black/10' : 'border-white/10'
             }`}
           >
             {!isVideoModeActive ? (
               <button type="button" onClick={togglePlayPause} className="relative w-full h-full block">
                 {currentTrack.highResThumbnail || currentTrack.thumbnail ? (
-                  <img
-                    src={currentTrack.highResThumbnail || currentTrack.thumbnail}
+                  <SmartThumbnail
+                    src={currentTrack.thumbnail}
+                    highResSrc={currentTrack.highResThumbnail}
+                    videoId={currentTrack.id}
                     alt={currentTrack.title}
-                    referrerPolicy="no-referrer"
-                    onError={(e) => {
-                      const img = e.currentTarget;
-                      if (img.src !== currentTrack.thumbnail) img.src = currentTrack.thumbnail;
-                    }}
+                    size="large"
+                    priority
+                    loading="eager"
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -838,17 +837,22 @@ export const FullPlayerModal: React.FC = () => {
               </button>
             ) : (
               <div className="w-full h-full flex items-center justify-center bg-zinc-950">
-                <img
-                  src={currentTrack.highResThumbnail || currentTrack.thumbnail}
-                  alt={currentTrack.title}
-                  onError={(e) => {
-                    const img = e.currentTarget;
-                    if (img.src !== currentTrack.thumbnail) img.src = currentTrack.thumbnail;
-                  }}
-                  className={`w-full h-full object-cover transition-opacity duration-150 ${
+                <div
+                  className={`w-full h-full transition-opacity duration-150 ${
                     shouldShowVideoPlayer ? 'opacity-0' : 'opacity-100'
                   }`}
-                />
+                >
+                  <SmartThumbnail
+                    src={currentTrack.thumbnail}
+                    highResSrc={currentTrack.highResThumbnail}
+                    videoId={currentTrack.id}
+                    alt={currentTrack.title}
+                    size="large"
+                    priority
+                    loading="eager"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
               </div>
             )}
             {/* Transparent shield active only while dragging so iframe never steals touch */}
@@ -859,7 +863,7 @@ export const FullPlayerModal: React.FC = () => {
             <button
               type="button"
               onClick={unmuteAutoplay}
-              className="mt-3 px-3.5 py-1.5 rounded-full bg-zinc-900/90 border border-white/15 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg active:scale-95 transition-transform"
+              className="liquid-glass-btn mt-3 px-3.5 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 active:scale-95 transition-transform"
             >
               <VolumeX className="w-3.5 h-3.5" />
               <span>Ativar som</span>
@@ -875,10 +879,10 @@ export const FullPlayerModal: React.FC = () => {
         )}
 
         {/* Unified Controls Card + 4 Secondary Pills */}
-        <section className="w-full shrink-0 space-y-3">
+        <section className="w-full max-w-3xl mx-auto shrink-0 space-y-3">
           <div
-            className={`rounded-3xl border p-4 sm:p-5 backdrop-blur-md space-y-4 ${
-              isLight ? 'bg-white/90 border-black/10' : 'bg-zinc-950/90 border-white/10'
+            className={`glass-panel rounded-3xl p-4 sm:p-5 space-y-4 ${
+              isLight ? 'text-slate-900' : 'text-white'
             }`}
           >
             {/* Title, Artist & Favorite Heart */}
@@ -899,15 +903,13 @@ export const FullPlayerModal: React.FC = () => {
                 type="button"
                 onClick={() => toggleFavorite(currentTrack)}
                 aria-label="Favoritar"
-                className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-transform active:scale-90 ${
                   isFav
-                    ? 'text-pink-500 bg-pink-950/30 border border-pink-900/40'
-                    : isLight
-                    ? 'text-slate-500 hover:bg-zinc-100'
-                    : 'text-zinc-400 hover:bg-zinc-900'
+                    ? 'liquid-glass-btn-active text-pink-500'
+                    : 'liquid-glass-btn'
                 }`}
               >
-                <Heart className={`w-5 h-5 ${isFav ? 'fill-current' : ''}`} />
+                <Heart className={`w-5 h-5 ${isFav ? 'fill-current text-pink-500' : ''}`} />
               </button>
             </div>
 
@@ -937,40 +939,31 @@ export const FullPlayerModal: React.FC = () => {
               </div>
             </div>
 
-            {/* Main Controls: -10s, Prev, Circular Play/Pause, +10s, Next */}
+            {/* Main Controls: Prev, -10s, Circular Play/Pause, +10s, Next */}
             <div className="flex items-center justify-between px-1 sm:px-2 pt-0.5 gap-1">
-              <button
-                type="button"
-                onClick={() => seek(Math.max(0, currentTime - 10))}
-                aria-label="Voltar 10 segundos"
-                className={`h-10 px-2.5 rounded-full border text-xs font-mono shrink-0 active:scale-95 transition-transform ${
-                  isLight
-                    ? 'bg-slate-100 border-black/10 text-slate-800'
-                    : 'bg-zinc-900/90 border-white/10 text-zinc-200'
-                }`}
-              >
-                -10s
-              </button>
-
               <button
                 type="button"
                 onClick={previousTrack}
                 aria-label="Anterior"
-                className={`w-11 h-11 rounded-full flex items-center justify-center active:scale-95 transition-transform shrink-0 ${
-                  isLight ? 'text-slate-900 hover:bg-zinc-100' : 'text-white hover:bg-white/10'
-                }`}
+                className="liquid-glass-btn w-11 h-11 rounded-full flex items-center justify-center active:scale-95 transition-transform shrink-0"
               >
                 <SkipBack className="w-5 h-5 sm:w-6 sm:h-6 fill-current" />
               </button>
 
               <button
                 type="button"
+                onClick={() => seek(Math.max(0, currentTime - 10))}
+                aria-label="Voltar 10 segundos"
+                className="liquid-glass-btn h-10 px-2.5 rounded-full text-xs font-mono shrink-0 active:scale-95 transition-transform"
+              >
+                -10s
+              </button>
+
+              <button
+                type="button"
                 onClick={togglePlayPause}
                 aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
-                className={`w-16 h-16 rounded-full flex items-center justify-center border-2 active:scale-95 shadow-lg transition-transform shrink-0 ${
-                  isLight ? 'bg-slate-900 text-white' : 'bg-black/70 text-white'
-                }`}
-                style={{ borderColor: 'var(--accent)' }}
+                className="liquid-glass-btn-active w-16 h-16 rounded-full flex items-center justify-center active:scale-95 transition-transform shrink-0"
               >
                 {isPlaying ? (
                   <Pause className="w-6 h-6 sm:w-7 sm:h-7 fill-current" />
@@ -983,11 +976,7 @@ export const FullPlayerModal: React.FC = () => {
                 type="button"
                 onClick={() => seek(Math.min(safeDuration, currentTime + 10))}
                 aria-label="Avançar 10 segundos"
-                className={`h-10 px-2.5 rounded-full border text-xs font-mono shrink-0 active:scale-95 transition-transform ${
-                  isLight
-                    ? 'bg-slate-100 border-black/10 text-slate-800'
-                    : 'bg-zinc-900/90 border-white/10 text-zinc-200'
-                }`}
+                className="liquid-glass-btn h-10 px-2.5 rounded-full text-xs font-mono shrink-0 active:scale-95 transition-transform"
               >
                 +10s
               </button>
@@ -996,9 +985,7 @@ export const FullPlayerModal: React.FC = () => {
                 type="button"
                 onClick={nextTrack}
                 aria-label="Próxima"
-                className={`w-11 h-11 rounded-full flex items-center justify-center active:scale-95 transition-transform shrink-0 ${
-                  isLight ? 'text-slate-900 hover:bg-zinc-100' : 'text-white hover:bg-white/10'
-                }`}
+                className="liquid-glass-btn w-11 h-11 rounded-full flex items-center justify-center active:scale-95 transition-transform shrink-0"
               >
                 <SkipForward className="w-5 h-5 sm:w-6 sm:h-6 fill-current" />
               </button>
@@ -1012,11 +999,7 @@ export const FullPlayerModal: React.FC = () => {
               onClick={handleToggleRelated}
               aria-label={showRelatedVideos ? 'Ocultar sugestões relacionadas' : 'Mostrar sugestões relacionadas'}
               aria-expanded={showRelatedVideos}
-              className={`h-9 px-6 rounded-full border flex items-center justify-center active:scale-95 transition-all ${
-                isLight
-                  ? 'bg-white border-black/10 text-slate-700 hover:bg-zinc-100'
-                  : 'bg-zinc-950/90 border-white/10 text-zinc-200 hover:bg-zinc-900'
-              }`}
+              className="liquid-glass-btn h-9 px-6 rounded-full flex items-center justify-center active:scale-95 transition-all"
             >
               {showRelatedVideos ? (
                 <ChevronDown className="w-5 h-5" />
@@ -1045,9 +1028,12 @@ export const FullPlayerModal: React.FC = () => {
                     }`}
                   >
                     <div className="w-full aspect-video rounded-xl overflow-hidden bg-zinc-900 mb-1.5 relative">
-                      <img
+                      <SmartThumbnail
                         src={video.thumbnail}
+                        highResSrc={video.highResThumbnail}
+                        videoId={video.id}
                         alt={video.title}
+                        size="small"
                         loading="lazy"
                         className="w-full h-full object-cover"
                       />
@@ -1107,9 +1093,7 @@ export const FullPlayerModal: React.FC = () => {
                 setShowMoreMenu(false);
                 setShowSpeedModal(true);
               }}
-              className={`w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm ${
-                isLight ? 'bg-zinc-100 text-slate-800' : 'bg-zinc-900/70 text-zinc-200'
-              }`}
+              className="liquid-glass-btn w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
             >
               <span className="flex items-center gap-2.5">
                 <Clock className="w-4 h-4" style={{ color: 'var(--accent)' }} />
@@ -1123,9 +1107,7 @@ export const FullPlayerModal: React.FC = () => {
                 setShowMoreMenu(false);
                 setShowQueueDrawer(true);
               }}
-              className={`w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm ${
-                isLight ? 'bg-zinc-100 text-slate-800' : 'bg-zinc-900/70 text-zinc-200'
-              }`}
+              className="liquid-glass-btn w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
             >
               <span className="flex items-center gap-2.5">
                 <ListMusic className="w-4 h-4" style={{ color: 'var(--accent)' }} />
@@ -1139,9 +1121,7 @@ export const FullPlayerModal: React.FC = () => {
                 window.dispatchEvent(new CustomEvent('oblivion-request-pip'));
                 setShowMoreMenu(false);
               }}
-              className={`w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm ${
-                isLight ? 'bg-zinc-100 text-slate-800' : 'bg-zinc-900/70 text-zinc-200'
-              }`}
+              className="liquid-glass-btn w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
             >
               <PictureInPicture2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
               Picture-in-Picture (Janela flutuante)
@@ -1152,9 +1132,7 @@ export const FullPlayerModal: React.FC = () => {
                 setShowMoreMenu(false);
                 setIsSleepModalOpen(true);
               }}
-              className={`w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm ${
-                isLight ? 'bg-zinc-100 text-slate-800' : 'bg-zinc-900/70 text-zinc-200'
-              }`}
+              className="liquid-glass-btn w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
             >
               <span className="flex items-center gap-2.5">
                 <Moon className="w-4 h-4" style={{ color: 'var(--accent)' }} />
@@ -1170,9 +1148,7 @@ export const FullPlayerModal: React.FC = () => {
                 setShowMoreMenu(false);
                 setIsBatterySaverOpen(true);
               }}
-              className={`w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm ${
-                isLight ? 'bg-zinc-100 text-slate-800' : 'bg-zinc-900/70 text-zinc-200'
-              }`}
+              className="liquid-glass-btn w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
             >
               <BatteryCharging className="w-4 h-4" style={{ color: 'var(--accent)' }} />
               Economia AMOLED
@@ -1183,9 +1159,7 @@ export const FullPlayerModal: React.FC = () => {
                 setShowMoreMenu(false);
                 setIsPlaylistModalOpen(true);
               }}
-              className={`w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm ${
-                isLight ? 'bg-zinc-100 text-slate-800' : 'bg-zinc-900/70 text-zinc-200'
-              }`}
+              className="liquid-glass-btn w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
             >
               <Plus className="w-4 h-4" style={{ color: 'var(--accent)' }} />
               Adicionar à Playlist
@@ -1196,9 +1170,7 @@ export const FullPlayerModal: React.FC = () => {
                 setShowMoreMenu(false);
                 setIsShareModalOpen(true);
               }}
-              className={`w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm ${
-                isLight ? 'bg-zinc-100 text-slate-800' : 'bg-zinc-900/70 text-zinc-200'
-              }`}
+              className="liquid-glass-btn w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
             >
               <Share2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
               Compartilhar
@@ -1211,9 +1183,7 @@ export const FullPlayerModal: React.FC = () => {
                 handleSaveClick();
                 setShowMoreMenu(false);
               }}
-              className={`w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm ${
-                isLight ? 'bg-zinc-100 text-slate-800' : 'bg-zinc-900/70 text-zinc-200'
-              }`}
+              className="liquid-glass-btn w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
             >
               <Download className="w-4 h-4" style={{ color: 'var(--accent)' }} />
               Salvar
@@ -1249,14 +1219,11 @@ export const FullPlayerModal: React.FC = () => {
                     setPlaybackRate(rate);
                     setShowSpeedModal(false);
                   }}
-                  className={`py-2 text-xs font-mono rounded-xl ${
+                  className={`py-2 text-xs font-mono rounded-full transition-all active:scale-95 ${
                     playbackRate === rate
-                      ? 'text-white font-bold'
-                      : isLight
-                      ? 'bg-zinc-100 text-slate-600'
-                      : 'bg-zinc-900 text-zinc-400'
+                      ? 'liquid-glass-btn-active font-bold'
+                      : 'liquid-glass-btn'
                   }`}
-                  style={playbackRate === rate ? { backgroundColor: 'var(--accent)' } : undefined}
                 >
                   {rate}x
                 </button>

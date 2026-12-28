@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useAudio } from '../../context/AudioContext';
+import { SmartThumbnail } from '../common/SmartThumbnail';
 import { Play, Pause, SkipForward, ChevronUp } from 'lucide-react';
 
-export const MiniPlayer: React.FC = () => {
+const MiniPlayerInner: React.FC = () => {
   const {
     currentTrack,
     isPlaying,
@@ -11,7 +12,6 @@ export const MiniPlayer: React.FC = () => {
     dismissPlayer,
     setIsFullPlayerOpen,
     isFullPlayerOpen,
-    currentAccent,
     themeSettings,
   } = useAudio();
 
@@ -157,25 +157,24 @@ export const MiniPlayer: React.FC = () => {
           : 'transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 200ms ease',
         touchAction: 'pan-y',
       }}
-      className="fixed bottom-[calc(5.6rem+env(safe-area-inset-bottom,0px))] left-4 right-4 max-w-md mx-auto z-[46] cursor-pointer group animate-fade-in select-none"
+      className="fixed bottom-[calc(max(1rem,env(safe-area-inset-bottom,0px))+4.25rem)] left-4 right-4 max-w-[360px] mx-auto z-[46] cursor-pointer group animate-fade-in select-none"
     >
-      <div
-        className={`relative overflow-hidden rounded-[28px] border backdrop-blur-2xl px-2 py-1.5 transition-colors duration-200 active:scale-[0.99] ${
-          isLight
-            ? 'bg-white/75 border-slate-900/10 shadow-[0_12px_32px_rgba(15,23,42,0.12)] hover:border-slate-900/20'
-            : 'bg-zinc-900/65 border-white/15 shadow-[0_16px_40px_rgba(0,0,0,0.55)] hover:border-white/25'
-        }`}
-      >
+      <div className="liquid-glass relative overflow-hidden rounded-[28px] px-2 py-1.5 transition-transform duration-200 active:scale-[0.99]">
         <div className="flex items-center justify-between gap-2.5 min-h-[44px]">
           {/* 16:9 Artwork matching floating bar's rounded inset */}
           <div
             className={`relative h-[38px] aspect-video rounded-[20px] overflow-hidden shrink-0 shadow-sm border ${
-              isLight ? 'border-slate-900/10' : 'border-white/15'
+              isLight ? 'border-black/10' : 'border-white/15'
             }`}
           >
-            <img
+            <SmartThumbnail
               src={currentTrack.thumbnail}
+              highResSrc={currentTrack.highResThumbnail}
+              videoId={currentTrack.id}
               alt={currentTrack.title}
+              size="small"
+              priority
+              loading="eager"
               draggable={false}
               className="w-full h-full object-cover"
             />
@@ -183,10 +182,10 @@ export const MiniPlayer: React.FC = () => {
 
           {/* Track Metadata */}
           <div className="flex-1 min-w-0">
-            <p className={`text-[13px] font-semibold leading-tight truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>
+            <p className={`text-[13px] font-semibold leading-tight truncate ${isLight ? 'text-neutral-950' : 'text-white'}`}>
               {currentTrack.title}
             </p>
-            <p className={`text-[11px] leading-tight truncate flex items-center gap-1 mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-300'}`}>
+            <p className={`text-[11px] leading-tight truncate flex items-center gap-1 mt-0.5 ${isLight ? 'text-neutral-600' : 'text-neutral-300'}`}>
               <span className="truncate">{currentTrack.artist}</span>
               <span className="shrink-0">·</span>
               <span className="text-[10px] font-medium shrink-0">
@@ -199,27 +198,21 @@ export const MiniPlayer: React.FC = () => {
           <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
             <button
               onClick={togglePlayPause}
-              className={`w-[42px] h-[42px] rounded-[20px] text-white ${currentAccent.bgClass} shadow-md flex items-center justify-center transition-transform active:scale-90`}
+              className="liquid-glass-btn-active w-[40px] h-[40px] rounded-full flex items-center justify-center transition-transform active:scale-90"
             >
               {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
             </button>
 
             <button
               onClick={nextTrack}
-              className={`w-[42px] h-[42px] rounded-[20px] flex items-center justify-center transition-colors ${
-                isLight
-                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-900/5'
-                  : 'text-zinc-300 hover:text-white hover:bg-white/10'
-              }`}
+              className="liquid-glass-btn w-[38px] h-[38px] rounded-full flex items-center justify-center transition-transform active:scale-90"
             >
               <SkipForward className="w-4 h-4" />
             </button>
 
             <button
               onClick={() => setIsFullPlayerOpen(true)}
-              className={`p-2 rounded-[20px] transition-colors hidden sm:block ${
-                isLight ? 'text-slate-400 hover:text-slate-700' : 'text-zinc-400 hover:text-white'
-              }`}
+              className="liquid-glass-btn w-[34px] h-[34px] rounded-full items-center justify-center transition-transform active:scale-90 hidden sm:flex"
             >
               <ChevronUp className="w-4 h-4" />
             </button>
@@ -229,3 +222,5 @@ export const MiniPlayer: React.FC = () => {
     </div>
   );
 };
+
+export const MiniPlayer = React.memo(MiniPlayerInner);
