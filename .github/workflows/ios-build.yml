@@ -10,11 +10,12 @@ on:
       runner:
         description: 'GitHub Actions macOS runner'
         required: false
-        default: 'macos-15'
+        default: 'macos-15-intel'
         type: choice
         options:
-          - macos-15
           - macos-15-intel
+          - macos-15
+          - macos-26
           - macos-latest
 
 permissions:
@@ -27,7 +28,7 @@ concurrency:
 jobs:
   build-ios:
     name: Build, Validate & Release iOS IPA
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 40
 
     env:
@@ -132,7 +133,7 @@ jobs:
           fi
 
       - name: Build web application
-        run: npm run build
+        run: npx vite build
 
       - name: Ensure iOS platform exists
         run: |
@@ -338,7 +339,7 @@ jobs:
           app_del = pathlib.Path("ios/App/App/AppDelegate.swift")
           if app_del.exists():
               text = app_del.read_text(encoding="utf-8")
-              for imp in ["import AVKit", "import AVFoundation", "import CoreMedia", "import CoreVideo", "import WebKit", "import MediaPlayer", "import Capacitor"]:
+              for imp in ["import AVKit", "import AVFoundation", "import CoreMedia", "import CoreVideo", "import QuartzCore", "import WebKit", "import MediaPlayer", "import Capacitor"]:
                   if imp not in text:
                       if "import UIKit" in text:
                           text = text.replace("import UIKit", f"import UIKit\n{imp}", 1)
