@@ -360,7 +360,7 @@ jobs:
               private func configureBackgroundAudioSession() {
                   do {
                       let session = AVAudioSession.sharedInstance()
-                      try session.setCategory(.playback, mode: .default, options: [])
+                      try session.setCategory(.playback, mode: .moviePlayback)
                       try session.setActive(true)
                   } catch {
                       print("Failed to configure AVAudioSession:", error)
@@ -415,7 +415,9 @@ jobs:
               private var isVideoMode = false
               private var lastVideoFrame: CGRect?
               private var lastVideoRadius: CGFloat = 23
+              private var dragAnimator: UIViewPropertyAnimator?
               private var lastLoadTimestamp: TimeInterval = 0
+              private var lastResignTimestamp: TimeInterval = 0
               private var remoteCommandsConfigured = false
               private var nowPlayingTitle: String = "Oblivion"
               private var nowPlayingArtist: String = ""
@@ -426,6 +428,7 @@ jobs:
               private var nowPlayingArtworkUrl: String = ""
               private var cachedArtworkUrl: String = ""
               private var cachedArtwork: MPMediaItemArtwork?
+              private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
               func attach(to viewController: UIViewController?) {
                   let resolvedVC = (viewController as? CAPBridgeViewController)
@@ -474,6 +477,12 @@ jobs:
                       self,
                       selector: #selector(handleAudioInterruption(_:)),
                       name: AVAudioSession.interruptionNotification,
+                      object: nil
+                  )
+                  NotificationCenter.default.addObserver(
+                      self,
+                      selector: #selector(handleAudioRouteChange(_:)),
+                      name: AVAudioSession.routeChangeNotification,
                       object: nil
                   )
                   NotificationCenter.default.addObserver(
@@ -578,6 +587,7 @@ jobs:
                     videoId: videoId,
                     playerVars: {
                       autoplay: 1,
+                      enablejsapi: 1,
                       playsinline: 1,
                       controls: 1,
                       disablekb: 0,
@@ -657,7 +667,7 @@ jobs:
               private func activateAudioSession() {
                   do {
                       let session = AVAudioSession.sharedInstance()
-                      try session.setCategory(.playback, mode: .default, options: [])
+                      try session.setCategory(.playback, mode: .moviePlayback)
                       try session.setActive(true)
                   } catch {
                       print("AVAudioSession activation error:", error)
@@ -682,7 +692,25 @@ jobs:
                   }
               }
 
+              @objc private func handleAudioRouteChange(_ notification: Notification) {
+                  guard shouldBePlaying else { return }
+                  activateAudioSession()
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                      if self.shouldBePlaying {
+                          self.runPlayerJS("window.__oblivionPlay();")
+                      }
+                  }
+              }
+
+              private func endBackgroundTaskIfNeeded() {
+                  if backgroundTaskID != .invalid {
+                      UIApplication.shared.endBackgroundTask(backgroundTaskID)
+                      backgroundTaskID = .invalid
+                  }
+              }
+
               @objc private func handleAppDidBecomeActive() {
+                  endBackgroundTaskIfNeeded()
                   DispatchQueue.main.async {
                       guard self.isVideoMode,
                             let pwv = self.playerWebView,
@@ -690,6 +718,10 @@ jobs:
                             let frame = self.lastVideoFrame else {
                           return
                       }
+                      self.dragAnimator?.stopAnimation(true)
+                      self.dragAnimator = nil
+                      pwv.layer.removeAllAnimations()
+                      pwv.transform = .identity
                       pwv.frame = frame
                       pwv.scrollView.contentOffset = .zero
                       pwv.layer.cornerRadius = self.lastVideoRadius
@@ -702,20 +734,32 @@ jobs:
               }
 
               func handleEnterBackground() {
-                  DispatchQueue.main.async {
-                      if let pwv = self.playerWebView, let capVC = self.hostViewController {
-                          pwv.alpha = 0.002
-                          pwv.isUserInteractionEnabled = false
-                          capVC.view.insertSubview(pwv, at: 0)
+                  lastResignTimestamp = Date().timeIntervalSince1970
+                  // Never pause or hide active video WebView during resign/PiP/app-switch transitions
+                  if !shouldBePlaying {
+                      DispatchQueue.main.async {
+                          if let pwv = self.playerWebView, let capVC = self.hostViewController {
+                              pwv.alpha = 0.002
+                              pwv.isUserInteractionEnabled = false
+                              capVC.view.insertSubview(pwv, at: 0)
+                          }
+                      }
+                      return
+                  }
+                  if backgroundTaskID == .invalid {
+                      backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "OblivionAudioHandoff") { [weak self] in
+                          self?.endBackgroundTaskIfNeeded()
                       }
                   }
-                  guard shouldBePlaying else { return }
                   ensureBackgroundPlayback()
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+                      self?.endBackgroundTaskIfNeeded()
+                  }
               }
 
               private func ensureBackgroundPlayback() {
                   activateAudioSession()
-                  let delays: [Double] = [0.0, 0.15, 0.45, 0.9]
+                  let delays: [Double] = [0.0, 0.15, 0.45, 0.9, 1.6]
                   for delay in delays {
                       DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                           if self.shouldBePlaying {
@@ -750,6 +794,22 @@ jobs:
                       return .success
                   }
 
+                  center.togglePlayPauseCommand.isEnabled = true
+                  center.togglePlayPauseCommand.addTarget { _ in
+                      if self.shouldBePlaying {
+                          self.shouldBePlaying = false
+                          self.runPlayerJS("window.__oblivionPause();")
+                          self.emitToBridge(["type": "remote", "action": "pause"])
+                      } else {
+                          self.shouldBePlaying = true
+                          self.activateAudioSession()
+                          self.runPlayerJS("window.__oblivionPlay();")
+                          self.emitToBridge(["type": "remote", "action": "play"])
+                      }
+                      self.updateNowPlayingInfo()
+                      return .success
+                  }
+
                   center.nextTrackCommand.isEnabled = true
                   center.nextTrackCommand.addTarget { _ in
                       self.emitToBridge(["type": "remote", "action": "next"])
@@ -759,6 +819,30 @@ jobs:
                   center.previousTrackCommand.isEnabled = true
                   center.previousTrackCommand.addTarget { _ in
                       self.emitToBridge(["type": "remote", "action": "previous"])
+                      return .success
+                  }
+
+                  center.skipForwardCommand.isEnabled = true
+                  center.skipForwardCommand.preferredIntervals = [10]
+                  center.skipForwardCommand.addTarget { event in
+                      let delta = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
+                      let sec = max(0, self.nowPlayingElapsed + delta)
+                      self.nowPlayingElapsed = sec
+                      self.runPlayerJS("window.__oblivionSeek(\(sec));")
+                      self.emitToBridge(["type": "remote", "action": "seek", "seconds": sec])
+                      self.updateNowPlayingInfo()
+                      return .success
+                  }
+
+                  center.skipBackwardCommand.isEnabled = true
+                  center.skipBackwardCommand.preferredIntervals = [10]
+                  center.skipBackwardCommand.addTarget { event in
+                      let delta = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
+                      let sec = max(0, self.nowPlayingElapsed - delta)
+                      self.nowPlayingElapsed = sec
+                      self.runPlayerJS("window.__oblivionSeek(\(sec));")
+                      self.emitToBridge(["type": "remote", "action": "seek", "seconds": sec])
+                      self.updateNowPlayingInfo()
                       return .success
                   }
 
@@ -816,6 +900,7 @@ jobs:
                             let mainWebView = self.bridgeWebView else {
                           return
                       }
+                      let wasVideoMode = self.isVideoMode
                       self.isVideoMode = active
                       if active, let d = rectDict {
                           let x = (d["x"] as? Double) ?? Double((d["x"] as? Int) ?? 0)
@@ -825,6 +910,20 @@ jobs:
                           let radius = (d["radius"] as? Double) ?? Double((d["radius"] as? Int) ?? 23)
                           let localRect = CGRect(x: x, y: y, width: max(1, w), height: max(1, h))
                           let targetFrame = mainWebView.convert(localRect, to: capVC.view)
+                          if wasVideoMode,
+                             let prevFrame = self.lastVideoFrame,
+                             abs(prevFrame.origin.x - targetFrame.origin.x) < 0.5,
+                             abs(prevFrame.origin.y - targetFrame.origin.y) < 0.5,
+                             abs(prevFrame.size.width - targetFrame.size.width) < 0.5,
+                             abs(prevFrame.size.height - targetFrame.size.height) < 0.5,
+                             abs(self.lastVideoRadius - CGFloat(radius)) < 0.5,
+                             self.dragAnimator?.isRunning == true {
+                              return
+                          }
+                          self.dragAnimator?.stopAnimation(true)
+                          self.dragAnimator = nil
+                          pwv.layer.removeAllAnimations()
+                          pwv.transform = .identity
                           self.lastVideoFrame = targetFrame
                           self.lastVideoRadius = CGFloat(radius)
                           pwv.frame = targetFrame
@@ -836,12 +935,65 @@ jobs:
                           pwv.isUserInteractionEnabled = true
                           capVC.view.bringSubviewToFront(pwv)
                       } else {
+                          self.dragAnimator?.stopAnimation(true)
+                          self.dragAnimator = nil
+                          pwv.layer.removeAllAnimations()
+                          pwv.transform = .identity
                           self.lastVideoFrame = nil
                           pwv.alpha = 0.002
                           pwv.isUserInteractionEnabled = false
                           pwv.layer.cornerRadius = 0
                           pwv.frame = CGRect(x: 0, y: 0, width: 272, height: 153)
                           capVC.view.insertSubview(pwv, at: 0)
+                      }
+                  }
+              }
+
+              private func applyDragTransform(dy: CGFloat, scale: CGFloat, opacity: CGFloat, durationMs: Double) {
+                  DispatchQueue.main.async {
+                      guard let pwv = self.playerWebView,
+                            let capVC = self.hostViewController,
+                            let base = self.lastVideoFrame,
+                            self.isVideoMode || opacity <= 0.01 else {
+                          return
+                      }
+                      self.dragAnimator?.stopAnimation(true)
+                      self.dragAnimator = nil
+                      pwv.layer.removeAllAnimations()
+
+                      let safeScale = max(0.05, scale)
+                      let ox = capVC.view.bounds.midX
+                      let oy = capVC.view.bounds.maxY
+                      let newMidX = ox + (base.midX - ox) * safeScale
+                      let newMidY = oy + (base.midY - oy) * safeScale + dy
+                      let tx = newMidX - base.midX
+                      let ty = newMidY - base.midY
+                      let isRest = abs(dy) < 0.5 && abs(safeScale - 1.0) < 0.001 && opacity >= 0.99
+                      let targetTransform = isRest
+                          ? CGAffineTransform.identity
+                          : CGAffineTransform(translationX: tx, y: ty).scaledBy(x: safeScale, y: safeScale)
+                      let targetAlpha = max(0.0, min(1.0, opacity))
+                      let allowInteraction = isRest
+
+                      if durationMs > 0 {
+                          let animator = UIViewPropertyAnimator(
+                              duration: durationMs / 1000.0,
+                              controlPoint1: CGPoint(x: 0.32, y: 0.72),
+                              controlPoint2: CGPoint(x: 0.0, y: 1.0)
+                          )
+                          animator.addAnimations {
+                              pwv.transform = targetTransform
+                              pwv.alpha = targetAlpha
+                          }
+                          animator.addCompletion { _ in
+                              pwv.isUserInteractionEnabled = allowInteraction
+                          }
+                          self.dragAnimator = animator
+                          animator.startAnimation()
+                      } else {
+                          pwv.transform = targetTransform
+                          pwv.alpha = targetAlpha
+                          pwv.isUserInteractionEnabled = allowInteraction
                       }
                   }
               }
@@ -933,6 +1085,18 @@ jobs:
                           if isVideoMode || active {
                               updateVideoPresentation(active: active, rectDict: active ? dict : nil)
                           }
+                      case "enterPip":
+                          activateAudioSession()
+                          if shouldBePlaying {
+                              runPlayerJS("window.__oblivionPlay();")
+                          }
+                          updateNowPlayingInfo()
+                      case "setDragTransform":
+                          let dy = (dict["dy"] as? Double) ?? Double((dict["dy"] as? Int) ?? 0)
+                          let scale = (dict["scale"] as? Double) ?? Double((dict["scale"] as? Int) ?? 1)
+                          let opacity = (dict["opacity"] as? Double) ?? Double((dict["opacity"] as? Int) ?? 1)
+                          let durationMs = (dict["durationMs"] as? Double) ?? Double((dict["durationMs"] as? Int) ?? 0)
+                          applyDragTransform(dy: CGFloat(dy), scale: CGFloat(scale), opacity: CGFloat(opacity), durationMs: durationMs)
                       default:
                           break
                       }
@@ -951,8 +1115,10 @@ jobs:
                               shouldBePlaying = true
                               updateNowPlayingInfo()
                           } else if state == 2 {
-                              let sinceLoad = Date().timeIntervalSince1970 - lastLoadTimestamp
-                              if !inForeground && shouldBePlaying {
+                              let now = Date().timeIntervalSince1970
+                              let sinceLoad = now - lastLoadTimestamp
+                              let sinceResign = now - lastResignTimestamp
+                              if (!inForeground || sinceResign < 2.2) && shouldBePlaying {
                                   ensureBackgroundPlayback()
                                   return
                               } else if inForeground && sinceLoad > 1.5 {

@@ -1133,49 +1133,75 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [queue, queueIndex, currentTime, playTrack, seek]);
 
-  // System MediaSession Sync for Background Audio Control
+  // System MediaSession Sync for Background Audio & PiP Control
   useEffect(() => {
-    if (typeof window !== 'undefined' && 'mediaSession' in navigator && currentTrack) {
+    if (typeof window === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (!currentTrack) {
       try {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: currentTrack.title,
-          artist: currentTrack.artist,
-          album: 'Oblivion',
-          artwork: [
-            { src: currentTrack.thumbnail, sizes: '96x96', type: 'image/jpeg' },
-            { src: currentTrack.thumbnail, sizes: '128x128', type: 'image/jpeg' },
-            { src: currentTrack.thumbnail, sizes: '192x192', type: 'image/jpeg' },
-            { src: currentTrack.highResThumbnail || currentTrack.thumbnail, sizes: '512x512', type: 'image/jpeg' },
-          ],
-        });
-
-        navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-
-        navigator.mediaSession.setActionHandler('play', () => {
-          if (!isPlaying) togglePlayPause();
-        });
-        navigator.mediaSession.setActionHandler('pause', () => {
-          if (isPlaying) togglePlayPause();
-        });
-        navigator.mediaSession.setActionHandler('previoustrack', () => previousTrack());
-        navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack());
-        navigator.mediaSession.setActionHandler('seekto', (details) => {
-          if (details.seekTime !== undefined) seek(details.seekTime);
-        });
-        navigator.mediaSession.setActionHandler('seekbackward', (details) => {
-          const skip = details.seekOffset || 10;
-          seek(Math.max(0, currentTimeRef.current - skip));
-        });
-        navigator.mediaSession.setActionHandler('seekforward', (details) => {
-          const skip = details.seekOffset || 10;
-          seek(Math.min(durationRef.current, currentTimeRef.current + skip));
-        });
-        navigator.mediaSession.setActionHandler('stop', () => {
-          if (isPlaying) togglePlayPause();
-        });
-      } catch (e) {
-        console.warn('MediaSession sync notice:', e);
+        ms.metadata = null;
+        ms.playbackState = 'none';
+      } catch {
+        // ignore
       }
+      return;
+    }
+
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        const thumb = currentTrack.thumbnail;
+        const hiRes = currentTrack.highResThumbnail || thumb;
+        const artwork = thumb
+          ? [
+              { src: thumb, sizes: '96x96', type: 'image/jpeg' },
+              { src: thumb, sizes: '128x128', type: 'image/jpeg' },
+              { src: thumb, sizes: '192x192', type: 'image/jpeg' },
+              { src: hiRes, sizes: '512x512', type: 'image/jpeg' },
+            ]
+          : [];
+        ms.metadata = new MediaMetadata({
+          title: currentTrack.title,
+          artist: currentTrack.artist || 'Oblivion',
+          album: 'Oblivion',
+          artwork,
+        });
+      }
+
+      ms.playbackState = isPlaying ? 'playing' : 'paused';
+
+      ms.setActionHandler('play', () => {
+        if (!isPlayingRef.current) togglePlayPause();
+      });
+      ms.setActionHandler('pause', () => {
+        if (isPlayingRef.current) togglePlayPause();
+      });
+      ms.setActionHandler('previoustrack', () => previousTrack());
+      ms.setActionHandler('nexttrack', () => nextTrack());
+      ms.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number' && isFinite(details.seekTime)) {
+          seek(Math.max(0, details.seekTime));
+        }
+      });
+      ms.setActionHandler('seekbackward', (details) => {
+        const skip = details.seekOffset || 10;
+        seek(Math.max(0, currentTimeRef.current - skip));
+      });
+      ms.setActionHandler('seekforward', (details) => {
+        const skip = details.seekOffset || 10;
+        seek(Math.min(Math.max(durationRef.current, 0), currentTimeRef.current + skip));
+      });
+      ms.setActionHandler('stop', () => {
+        if (isPlayingRef.current) togglePlayPause();
+      });
+      try {
+        ms.setActionHandler('enterpictureinpicture' as MediaSessionAction, () => {
+          window.dispatchEvent(new CustomEvent('oblivion-request-pip'));
+        });
+      } catch {
+        // enterpictureinpicture MediaSession action not supported on all browsers
+      }
+    } catch (e) {
+      console.warn('MediaSession sync notice:', e);
     }
   }, [currentTrack, isPlaying, togglePlayPause, previousTrack, nextTrack, seek]);
 
@@ -1188,10 +1214,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       duration > 0
     ) {
       try {
+        const safeDuration = Math.max(duration, 1);
         navigator.mediaSession.setPositionState({
-          duration: Math.max(duration, 1),
+          duration: safeDuration,
           playbackRate: playbackRate || 1.0,
-          position: Math.min(Math.max(currentTime, 0), duration),
+          position: Math.min(Math.max(currentTime, 0), safeDuration),
         });
       } catch {
         // ignore

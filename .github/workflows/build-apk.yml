@@ -134,7 +134,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Patch AndroidManifest.xml (permissions, speech query, hardware acceleration)
+          # 1. Patch AndroidManifest.xml (permissions, PiP activity flags, foreground media service, speech query, hardware acceleration)
           python3 - <<'PY'
           import pathlib
           import re
@@ -148,6 +148,9 @@ jobs:
               "android.permission.WAKE_LOCK",
               "android.permission.RECORD_AUDIO",
               "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+              "android.permission.POST_NOTIFICATIONS",
           ]
           missing = [
               f'    <uses-permission android:name="{perm}" />'
@@ -172,16 +175,56 @@ jobs:
               )
               text = re.sub(r'(</manifest>)', queries_block + r'\1', text, count=1)
 
-          for attr, val in [
-              ("android:usesCleartextTraffic", "true"),
-              ("android:hardwareAccelerated", "true"),
-              ("android:largeHeap", "true"),
-          ]:
-              if attr not in text:
-                  text = text.replace("<application", f'<application {attr}="{val}"', 1)
+          def upsert_attr(tag: str, attr: str, value: str) -> str:
+              pattern = rf'{re.escape(attr)}="[^"]*"'
+              replacement = f'{attr}="{value}"'
+              if re.search(pattern, tag):
+                  return re.sub(pattern, replacement, tag, count=1)
+              if tag.endswith("/>"):
+                  return tag[:-2] + f' {replacement} />'
+              return tag[:-1] + f' {replacement}>'
+
+          def patch_application_tag(match: re.Match) -> str:
+              tag = match.group(0)
+              for attr, val in [
+                  ("android:usesCleartextTraffic", "true"),
+                  ("android:hardwareAccelerated", "true"),
+                  ("android:largeHeap", "true"),
+              ]:
+                  tag = upsert_attr(tag, attr, val)
+              return tag
+
+          text = re.sub(r'<application\b[^>]*>', patch_application_tag, text, count=1)
+
+          def patch_main_activity(match: re.Match) -> str:
+              tag = match.group(0)
+              if "MainActivity" not in tag:
+                  return tag
+              for attr, val in [
+                  ("android:supportsPictureInPicture", "true"),
+                  ("android:resizeableActivity", "true"),
+                  ("android:launchMode", "singleTask"),
+                  (
+                      "android:configChanges",
+                      "orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode",
+                  ),
+              ]:
+                  tag = upsert_attr(tag, attr, val)
+              return tag
+
+          text = re.sub(r'<activity\b[^>]*>', patch_main_activity, text)
+
+          if ".MediaPlaybackService" not in text:
+              service_block = (
+                  "        <service\n"
+                  '            android:name=".MediaPlaybackService"\n'
+                  '            android:exported="false"\n'
+                  '            android:foregroundServiceType="mediaPlayback" />\n'
+              )
+              text = re.sub(r'(</application>)', service_block + r'    \1', text, count=1)
 
           manifest_path.write_text(text, encoding="utf-8")
-          print("OK: AndroidManifest.xml optimized for audio/video playback and voice search")
+          print("OK: AndroidManifest.xml configured for PiP, background media service, and voice search")
           PY
 
           # 2. Patch Android strings.xml & dark OLED styles/colors
@@ -249,7 +292,7 @@ jobs:
           print(f"OK: Updated strings.xml, colors.xml, and pure dark styles.xml for {app_name}")
           PY
 
-          # 3. Optimize MainActivity.java for Android WebView media autoplay, hardware rendering, and dark system bars
+          # 3. Generate MediaPlaybackService.java and upgrade MainActivity.java for native PiP + background playback
           python3 - <<'PY'
           import os
           import pathlib
@@ -262,20 +305,307 @@ jobs:
               if not matches:
                   raise SystemExit("ERROR: MainActivity.java not found")
               main_act = matches[0]
-              rel = main_act.parent.relative_to("android/app/src/main/java")
+              pkg_dir = main_act.parent
+              rel = pkg_dir.relative_to("android/app/src/main/java")
               bundle_id = ".".join(rel.parts)
+
+          service_file = pkg_dir / "MediaPlaybackService.java"
+          service_code = (
+              f"package {bundle_id};\n\n"
+              "import android.app.Notification;\n"
+              "import android.app.NotificationChannel;\n"
+              "import android.app.NotificationManager;\n"
+              "import android.app.PendingIntent;\n"
+              "import android.app.Service;\n"
+              "import android.content.Intent;\n"
+              "import android.content.pm.ServiceInfo;\n"
+              "import android.os.Build;\n"
+              "import android.os.IBinder;\n"
+              "import androidx.core.app.NotificationCompat;\n\n"
+              "public class MediaPlaybackService extends Service {\n"
+              '    public static final String CHANNEL_ID = "oblivion_playback";\n'
+              "    public static final int NOTIFICATION_ID = 1001;\n\n"
+              '    public static final String ACTION_START_OR_UPDATE = "com.oblivion.ACTION_START_OR_UPDATE";\n'
+              '    public static final String ACTION_STOP = "com.oblivion.ACTION_STOP";\n'
+              '    public static final String ACTION_CMD_PLAY = "com.oblivion.ACTION_CMD_PLAY";\n'
+              '    public static final String ACTION_CMD_PAUSE = "com.oblivion.ACTION_CMD_PAUSE";\n'
+              '    public static final String ACTION_CMD_TOGGLE = "com.oblivion.ACTION_CMD_TOGGLE";\n'
+              '    public static final String ACTION_CMD_NEXT = "com.oblivion.ACTION_CMD_NEXT";\n'
+              '    public static final String ACTION_CMD_PREVIOUS = "com.oblivion.ACTION_CMD_PREVIOUS";\n'
+              '    public static final String ACTION_MEDIA_COMMAND = "com.oblivion.ACTION_MEDIA_COMMAND";\n'
+              '    public static final String EXTRA_COMMAND = "command";\n'
+              '    public static final String EXTRA_TITLE = "title";\n'
+              '    public static final String EXTRA_ARTIST = "artist";\n'
+              '    public static final String EXTRA_PLAYING = "playing";\n\n'
+              "    private String currentTitle = \"Oblivion\";\n"
+              "    private String currentArtist = \"\";\n"
+              "    private boolean currentPlaying = false;\n\n"
+              "    @Override\n"
+              "    public void onCreate() {\n"
+              "        super.onCreate();\n"
+              "        createNotificationChannel();\n"
+              "    }\n\n"
+              "    private void createNotificationChannel() {\n"
+              "        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n"
+              "            NotificationChannel channel = new NotificationChannel(\n"
+              "                CHANNEL_ID,\n"
+              "                \"Reproducao de midia\",\n"
+              "                NotificationManager.IMPORTANCE_LOW\n"
+              "            );\n"
+              "            channel.setDescription(\"Mantem o audio e o PiP ativos em segundo plano\");\n"
+              "            channel.setShowBadge(false);\n"
+              "            NotificationManager manager = getSystemService(NotificationManager.class);\n"
+              "            if (manager != null) {\n"
+              "                manager.createNotificationChannel(channel);\n"
+              "            }\n"
+              "        }\n"
+              "    }\n\n"
+              "    private PendingIntent makeServicePendingIntent(String action, int requestCode) {\n"
+              "        Intent intent = new Intent(this, MediaPlaybackService.class);\n"
+              "        intent.setAction(action);\n"
+              "        int flags = PendingIntent.FLAG_UPDATE_CURRENT;\n"
+              "        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {\n"
+              "            flags |= PendingIntent.FLAG_IMMUTABLE;\n"
+              "        }\n"
+              "        return PendingIntent.getService(this, requestCode, intent, flags);\n"
+              "    }\n\n"
+              "    private void dispatchCommand(String command) {\n"
+              "        Intent broadcast = new Intent(ACTION_MEDIA_COMMAND);\n"
+              "        broadcast.setPackage(getPackageName());\n"
+              "        broadcast.putExtra(EXTRA_COMMAND, command);\n"
+              "        sendBroadcast(broadcast);\n"
+              "    }\n\n"
+              "    private Notification buildNotification() {\n"
+              "        Intent openIntent = new Intent(this, MainActivity.class);\n"
+              "        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);\n"
+              "        int openFlags = PendingIntent.FLAG_UPDATE_CURRENT;\n"
+              "        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {\n"
+              "            openFlags |= PendingIntent.FLAG_IMMUTABLE;\n"
+              "        }\n"
+              "        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent, openFlags);\n\n"
+              "        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)\n"
+              "            .setSmallIcon(currentPlaying ? android.R.drawable.ic_media_play : android.R.drawable.ic_media_pause)\n"
+              "            .setContentTitle(currentTitle != null && !currentTitle.isEmpty() ? currentTitle : \"Oblivion\")\n"
+              "            .setContentText(currentArtist != null ? currentArtist : \"\")\n"
+              "            .setContentIntent(contentIntent)\n"
+              "            .setOnlyAlertOnce(true)\n"
+              "            .setOngoing(currentPlaying)\n"
+              "            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)\n"
+              "            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)\n"
+              "            .setPriority(NotificationCompat.PRIORITY_LOW)\n"
+              "            .addAction(android.R.drawable.ic_media_previous, \"Anterior\", makeServicePendingIntent(ACTION_CMD_PREVIOUS, 1))\n"
+              "            .addAction(\n"
+              "                currentPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,\n"
+              "                currentPlaying ? \"Pausar\" : \"Reproduzir\",\n"
+              "                makeServicePendingIntent(currentPlaying ? ACTION_CMD_PAUSE : ACTION_CMD_PLAY, 2)\n"
+              "            )\n"
+              "            .addAction(android.R.drawable.ic_media_next, \"Proxima\", makeServicePendingIntent(ACTION_CMD_NEXT, 3));\n\n"
+              "        return builder.build();\n"
+              "    }\n\n"
+              "    private void promoteForeground(Notification notification) {\n"
+              "        try {\n"
+              "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {\n"
+              "                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);\n"
+              "            } else {\n"
+              "                startForeground(NOTIFICATION_ID, notification);\n"
+              "            }\n"
+              "        } catch (Exception ignored) {\n"
+              "            // Avoid crashing on strict OEM foreground start policies\n"
+              "        }\n"
+              "    }\n\n"
+              "    @Override\n"
+              "    public int onStartCommand(Intent intent, int flags, int startId) {\n"
+              "        if (intent == null || intent.getAction() == null) {\n"
+              "            promoteForeground(buildNotification());\n"
+              "            return START_STICKY;\n"
+              "        }\n"
+              "        String action = intent.getAction();\n"
+              "        if (ACTION_STOP.equals(action)) {\n"
+              "            currentPlaying = false;\n"
+              "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {\n"
+              "                stopForeground(STOP_FOREGROUND_REMOVE);\n"
+              "            } else {\n"
+              "                stopForeground(true);\n"
+              "            }\n"
+              "            stopSelf();\n"
+              "            return START_NOT_STICKY;\n"
+              "        } else if (ACTION_CMD_PLAY.equals(action)) {\n"
+              "            currentPlaying = true;\n"
+              "            promoteForeground(buildNotification());\n"
+              "            dispatchCommand(\"play\");\n"
+              "        } else if (ACTION_CMD_PAUSE.equals(action)) {\n"
+              "            currentPlaying = false;\n"
+              "            dispatchCommand(\"pause\");\n"
+              "            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);\n"
+              "            if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification());\n"
+              "        } else if (ACTION_CMD_TOGGLE.equals(action)) {\n"
+              "            dispatchCommand(\"toggle\");\n"
+              "        } else if (ACTION_CMD_NEXT.equals(action)) {\n"
+              "            dispatchCommand(\"next\");\n"
+              "        } else if (ACTION_CMD_PREVIOUS.equals(action)) {\n"
+              "            dispatchCommand(\"previous\");\n"
+              "        } else if (ACTION_START_OR_UPDATE.equals(action)) {\n"
+              "            String t = intent.getStringExtra(EXTRA_TITLE);\n"
+              "            String a = intent.getStringExtra(EXTRA_ARTIST);\n"
+              "            if (t != null && !t.isEmpty()) currentTitle = t;\n"
+              "            if (a != null) currentArtist = a;\n"
+              "            currentPlaying = intent.getBooleanExtra(EXTRA_PLAYING, false);\n"
+              "            promoteForeground(buildNotification());\n"
+              "        }\n"
+              "        return START_STICKY;\n"
+              "    }\n\n"
+              "    @Override\n"
+              "    public void onDestroy() {\n"
+              "        try {\n"
+              "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {\n"
+              "                stopForeground(STOP_FOREGROUND_REMOVE);\n"
+              "            } else {\n"
+              "                stopForeground(true);\n"
+              "            }\n"
+              "        } catch (Exception ignored) {}\n"
+              "        super.onDestroy();\n"
+              "    }\n\n"
+              "    @Override\n"
+              "    public IBinder onBind(Intent intent) {\n"
+              "        return null;\n"
+              "    }\n"
+              "}\n"
+          )
+          service_file.write_text(service_code, encoding="utf-8")
 
           main_act.write_text(
               f"package {bundle_id};\n\n"
+              "import android.app.PictureInPictureParams;\n"
+              "import android.content.BroadcastReceiver;\n"
+              "import android.content.Context;\n"
+              "import android.content.Intent;\n"
+              "import android.content.IntentFilter;\n"
+              "import android.content.pm.PackageManager;\n"
+              "import android.content.res.Configuration;\n"
               "import android.graphics.Color;\n"
+              "import android.os.Build;\n"
               "import android.os.Bundle;\n"
+              "import android.util.Rational;\n"
               "import android.view.View;\n"
               "import android.view.Window;\n"
+              "import android.webkit.JavascriptInterface;\n"
               "import android.webkit.WebSettings;\n"
               "import android.webkit.WebView;\n"
+              "import androidx.core.content.ContextCompat;\n"
               "import androidx.core.view.WindowInsetsControllerCompat;\n"
               "import com.getcapacitor.BridgeActivity;\n\n"
               "public class MainActivity extends BridgeActivity {\n"
+              "    private volatile boolean isMediaPlaying = false;\n"
+              "    private volatile boolean isInPipMode = false;\n"
+              "    private boolean jsBridgeAdded = false;\n"
+              "    private boolean receiverRegistered = false;\n"
+              "    private String currentTitle = \"Oblivion\";\n"
+              "    private String currentArtist = \"\";\n\n"
+              "    private final BroadcastReceiver mediaActionReceiver = new BroadcastReceiver() {\n"
+              "        @Override\n"
+              "        public void onReceive(Context context, Intent intent) {\n"
+              "            if (intent == null) return;\n"
+              "            String cmd = intent.getStringExtra(MediaPlaybackService.EXTRA_COMMAND);\n"
+              "            if (cmd == null) return;\n"
+              "            final String safeCmd = cmd.replaceAll(\"[^a-z]\", \"\");\n"
+              "            runOnUiThread(() -> {\n"
+              "                if (bridge != null && bridge.getWebView() != null) {\n"
+              "                    bridge.getWebView().evaluateJavaScript(\n"
+              "                        \"window.dispatchEvent(new CustomEvent('oblivion-native-playback-action',{detail:{action:'\" + safeCmd + \"'}}));\",\n"
+              "                        null\n"
+              "                    );\n"
+              "                }\n"
+              "            });\n"
+              "        }\n"
+              "    };\n\n"
+              "    private class OblivionAndroidBridge {\n"
+              "        @JavascriptInterface\n"
+              "        public void setPlaybackState(boolean playing, String title, String artist, String artworkUrl) {\n"
+              "            isMediaPlaying = playing;\n"
+              "            if (title != null && !title.isEmpty()) currentTitle = title;\n"
+              "            if (artist != null) currentArtist = artist;\n"
+              "            runOnUiThread(() -> {\n"
+              "                updatePipParams();\n"
+              "                syncForegroundService();\n"
+              "            });\n"
+              "        }\n\n"
+              "        @JavascriptInterface\n"
+              "        public boolean enterPip() {\n"
+              "            final boolean[] entered = new boolean[] { false };\n"
+              "            if (supportsPip()) {\n"
+              "                runOnUiThread(() -> entered[0] = tryEnterPipMode());\n"
+              "                return true;\n"
+              "            }\n"
+              "            return entered[0];\n"
+              "        }\n\n"
+              "        @JavascriptInterface\n"
+              "        public boolean isPipSupported() {\n"
+              "            return supportsPip();\n"
+              "        }\n"
+              "    }\n\n"
+              "    private boolean supportsPip() {\n"
+              "        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O\n"
+              "            && getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);\n"
+              "    }\n\n"
+              "    private PictureInPictureParams buildPipParams(boolean playing) {\n"
+              "        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n"
+              "            PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()\n"
+              "                .setAspectRatio(new Rational(16, 9));\n"
+              "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {\n"
+              "                builder.setAutoEnterEnabled(playing);\n"
+              "                builder.setSeamlessResizeEnabled(true);\n"
+              "            }\n"
+              "            return builder.build();\n"
+              "        }\n"
+              "        return null;\n"
+              "    }\n\n"
+              "    private void updatePipParams() {\n"
+              "        if (supportsPip() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n"
+              "            try {\n"
+              "                PictureInPictureParams params = buildPipParams(isMediaPlaying);\n"
+              "                if (params != null) {\n"
+              "                    setPictureInPictureParams(params);\n"
+              "                }\n"
+              "            } catch (Exception ignored) {}\n"
+              "        }\n"
+              "    }\n\n"
+              "    private boolean tryEnterPipMode() {\n"
+              "        if (!supportsPip() || Build.VERSION.SDK_INT < Build.VERSION_CODES.O || isInPipMode) {\n"
+              "            return false;\n"
+              "        }\n"
+              "        try {\n"
+              "            PictureInPictureParams params = buildPipParams(isMediaPlaying);\n"
+              "            if (params != null) {\n"
+              "                return enterPictureInPictureMode(params);\n"
+              "            }\n"
+              "        } catch (Exception ignored) {}\n"
+              "        return false;\n"
+              "    }\n\n"
+              "    private void syncForegroundService() {\n"
+              "        try {\n"
+              "            if (isMediaPlaying) {\n"
+              "                Intent intent = new Intent(this, MediaPlaybackService.class);\n"
+              "                intent.setAction(MediaPlaybackService.ACTION_START_OR_UPDATE);\n"
+              "                intent.putExtra(MediaPlaybackService.EXTRA_TITLE, currentTitle);\n"
+              "                intent.putExtra(MediaPlaybackService.EXTRA_ARTIST, currentArtist);\n"
+              "                intent.putExtra(MediaPlaybackService.EXTRA_PLAYING, true);\n"
+              "                ContextCompat.startForegroundService(this, intent);\n"
+              "            } else {\n"
+              "                Intent stopIntent = new Intent(this, MediaPlaybackService.class);\n"
+              "                stopIntent.setAction(MediaPlaybackService.ACTION_STOP);\n"
+              "                startService(stopIntent);\n"
+              "            }\n"
+              "        } catch (Exception ignored) {}\n"
+              "    }\n\n"
+              "    private void keepWebViewAlive() {\n"
+              "        if (this.bridge != null && this.bridge.getWebView() != null) {\n"
+              "            try {\n"
+              "                WebView webView = this.bridge.getWebView();\n"
+              "                webView.onResume();\n"
+              "                webView.resumeTimers();\n"
+              "            } catch (Exception ignored) {}\n"
+              "        }\n"
+              "    }\n\n"
               "    @Override\n"
               "    public void onCreate(Bundle savedInstanceState) {\n"
               "        super.onCreate(savedInstanceState);\n"
@@ -284,7 +614,16 @@ jobs:
               "        window.setNavigationBarColor(Color.BLACK);\n"
               "        WindowInsetsControllerCompat controller = new WindowInsetsControllerCompat(window, window.getDecorView());\n"
               "        controller.setAppearanceLightStatusBars(false);\n"
-              "        controller.setAppearanceLightNavigationBars(false);\n"
+              "        controller.setAppearanceLightNavigationBars(false);\n\n"
+              "        if (!receiverRegistered) {\n"
+              "            IntentFilter filter = new IntentFilter(MediaPlaybackService.ACTION_MEDIA_COMMAND);\n"
+              "            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {\n"
+              "                registerReceiver(mediaActionReceiver, filter, Context.RECEIVER_NOT_EXPORTED);\n"
+              "            } else {\n"
+              "                registerReceiver(mediaActionReceiver, filter);\n"
+              "            }\n"
+              "            receiverRegistered = true;\n"
+              "        }\n"
               "    }\n\n"
               "    @Override\n"
               "    public void onStart() {\n"
@@ -298,12 +637,62 @@ jobs:
               "            settings.setDomStorageEnabled(true);\n"
               "            settings.setDatabaseEnabled(true);\n"
               "            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);\n"
+              "            if (!jsBridgeAdded) {\n"
+              "                webView.addJavascriptInterface(new OblivionAndroidBridge(), \"OblivionAndroidBridge\");\n"
+              "                jsBridgeAdded = true;\n"
+              "            }\n"
               "        }\n"
+              "        updatePipParams();\n"
+              "    }\n\n"
+              "    @Override\n"
+              "    protected void onNewIntent(Intent intent) {\n"
+              "        super.onNewIntent(intent);\n"
+              "        setIntent(intent);\n"
+              "    }\n\n"
+              "    @Override\n"
+              "    public void onUserLeaveHint() {\n"
+              "        super.onUserLeaveHint();\n"
+              "        if (isMediaPlaying) {\n"
+              "            tryEnterPipMode();\n"
+              "        }\n"
+              "    }\n\n"
+              "    @Override\n"
+              "    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {\n"
+              "        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);\n"
+              "        isInPipMode = isInPictureInPictureMode;\n"
+              "        keepWebViewAlive();\n"
+              "        if (this.bridge != null && this.bridge.getWebView() != null) {\n"
+              "            final String js = \"window.dispatchEvent(new CustomEvent('oblivion-pip-change',{detail:{active:\" + (isInPictureInPictureMode ? \"true\" : \"false\") + \"}}));\";\n"
+              "            this.bridge.getWebView().evaluateJavaScript(js, null);\n"
+              "        }\n"
+              "    }\n\n"
+              "    @Override\n"
+              "    public void onPause() {\n"
+              "        super.onPause();\n"
+              "        // Never pause WebView timers or audio decoding while playing in PiP or background\n"
+              "        if (isMediaPlaying || isInPipMode) {\n"
+              "            keepWebViewAlive();\n"
+              "        }\n"
+              "    }\n\n"
+              "    @Override\n"
+              "    public void onDestroy() {\n"
+              "        if (receiverRegistered) {\n"
+              "            try {\n"
+              "                unregisterReceiver(mediaActionReceiver);\n"
+              "            } catch (Exception ignored) {}\n"
+              "            receiverRegistered = false;\n"
+              "        }\n"
+              "        try {\n"
+              "            Intent stopIntent = new Intent(this, MediaPlaybackService.class);\n"
+              "            stopIntent.setAction(MediaPlaybackService.ACTION_STOP);\n"
+              "            startService(stopIntent);\n"
+              "        } catch (Exception ignored) {}\n"
+              "        super.onDestroy();\n"
               "    }\n"
               "}\n",
               encoding="utf-8",
           )
-          print(f"OK: Optimized {main_act} (autoplay unlocked, hardware WebView, pure black bars)")
+          print(f"OK: Generated {service_file} and upgraded {main_act} with native PiP + foreground service")
           PY
 
           # 4. Generate launcher icons from public/icon.png if available

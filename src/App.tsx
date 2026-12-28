@@ -52,9 +52,27 @@ const MainContent: React.FC = () => {
     window.scrollTo({ top: targetY, behavior: 'instant' as ScrollBehavior });
   }, [activeTab]);
 
+  // Dismiss static zero-flicker opening screen only after first frames are painted
+  useEffect(() => {
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        const dismiss = (window as unknown as { __oblivionDismissSplash?: (immediate?: boolean) => void }).__oblivionDismissSplash;
+        if (typeof dismiss === 'function') {
+          dismiss(false);
+        }
+      });
+    });
+    return () => {
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, []);
+
   return (
     <main
-      className={`relative min-h-screen font-sans antialiased selection:bg-violet-500 selection:text-white pb-24 transition-colors duration-200 ${
+      className={`relative min-h-screen font-sans antialiased selection:bg-violet-500 selection:text-white pb-[calc(6.75rem+env(safe-area-inset-bottom))] transition-colors duration-200 ${
         isLight ? 'text-slate-900' : 'text-white'
       }`}
     >

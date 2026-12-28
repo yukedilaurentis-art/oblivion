@@ -48,3 +48,51 @@ export function sendIosNativePlayerCommand(msg: Record<string, any>): boolean {
     return false;
   }
 }
+
+export function isAndroidDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android/i.test(navigator.userAgent || '');
+}
+
+export interface AndroidNativeBridge {
+  setPlaybackState?: (playing: boolean, title: string, artist: string, artworkUrl: string) => void;
+  enterPip?: () => boolean;
+  isPipSupported?: () => boolean;
+}
+
+export function getAndroidNativeBridge(): AndroidNativeBridge | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as typeof window & {
+    OblivionAndroidBridge?: AndroidNativeBridge;
+  };
+  return win.OblivionAndroidBridge || null;
+}
+
+export function syncAndroidNativePlayback(
+  playing: boolean,
+  title: string,
+  artist: string,
+  artworkUrl?: string
+): boolean {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge || typeof bridge.setPlaybackState !== 'function') return false;
+  try {
+    bridge.setPlaybackState(playing, title || 'Oblivion', artist || '', artworkUrl || '');
+    return true;
+  } catch (e) {
+    console.warn('Android native playback sync error:', e);
+    return false;
+  }
+}
+
+export function requestAndroidNativePip(): boolean {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge || typeof bridge.enterPip !== 'function') return false;
+  try {
+    return Boolean(bridge.enterPip());
+  } catch (e) {
+    console.warn('Android native PiP error:', e);
+    return false;
+  }
+}
+

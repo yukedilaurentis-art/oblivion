@@ -4,7 +4,9 @@ import {
   getIosNativePlayerHandler,
   isCapacitorNative,
   isIosDevice,
+  requestAndroidNativePip,
   sendIosNativePlayerCommand,
+  syncAndroidNativePlayback,
 } from '../../utils/native';
 import { fetchNativeAudioStreamUrl } from '../../utils/youtube';
 
@@ -119,6 +121,8 @@ export const HiddenYouTubeEngine: React.FC = () => {
     previousTrack,
     seek,
     videoSlotRect,
+    currentTime,
+    duration,
   } = useAudio();
 
   const isNative = isCapacitorNative();
@@ -126,6 +130,8 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const isAndroidNative = isNative && !isIosNative;
   const [hasIosBridge, setHasIosBridge] = useState<boolean>(() => Boolean(getIosNativePlayerHandler()));
   const [iosBridgeTimedOut, setIosBridgeTimedOut] = useState<boolean>(false);
+  const [isAndroidPipActive, setIsAndroidPipActive] = useState<boolean>(false);
+  const [isWebPipActive, setIsWebPipActive] = useState<boolean>(false);
 
   // Android / older iOS fallback: direct <audio> stream, then iframe
   const [nativeUseIframeFallbackForId, setNativeUseIframeFallbackForId] = useState<string | null>(null);
@@ -142,6 +148,11 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const kickTimersRef = useRef<number[]>([]);
   const silentAudioRef = useRef<HTMLAudioElement | null>(null);
   const silentUrlRef = useRef<string | null>(null);
+  const pipVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pipCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pipStreamRef = useRef<MediaStream | null>(null);
+  const pipImageRef = useRef<HTMLImageElement | null>(null);
+  const pipImageUrlRef = useRef<string>('');
   const lastLoadedTrackIdRef = useRef<string | null>(null);
   const pendingTrackToLoadRef = useRef<{ videoId: string; autoplay: boolean } | null>(null);
   const loadTokenRef = useRef<number>(0);
@@ -154,6 +165,9 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const isAutoplayMutedRef = useRef<boolean>(isAutoplayMuted);
   const playbackRateRef = useRef<number>(playbackRate);
   const currentTrackIdRef = useRef<string | null>(currentTrack?.id || null);
+  const currentTrackRef = useRef(currentTrack);
+  const currentTimeRef = useRef<number>(currentTime || 0);
+  const durationRef = useRef<number>(duration || 0);
   const lastTrackLoadAtRef = useRef<number>(0);
   const lastBackgroundTransitionAtRef = useRef<number>(0);
   const audioBridgeRef = useRef<any>(null);
@@ -183,8 +197,175 @@ export const HiddenYouTubeEngine: React.FC = () => {
   isAutoplayMutedRef.current = isAutoplayMuted;
   playbackRateRef.current = playbackRate;
   currentTrackIdRef.current = currentTrack?.id || null;
+  currentTrackRef.current = currentTrack;
+  currentTimeRef.current = currentTime || 0;
+  durationRef.current = duration || 0;
   nativeFallbackRef.current = nativeUseIframeFallbackForId;
   androidAudioFallbackRef.current = androidAudioFallbackForId;
+
+  // Keep PiP bridge canvas frame synchronized with current track/time without touching the single YouTube iframe
+  const drawPipBridgeFrame = useCallback(() => {
+    const canvas = pipCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const trk = currentTrackRef.current;
+    const t = Math.max(0, currentTimeRef.current || 0);
+    const d = Math.max(0, durationRef.current || 0);
+    const playing = isPlayingRef.current;
+
+    ctx.fillStyle = '#07070b';
+    ctx.fillRect(0, 0, w, h);
+
+    // Draw thumbnail if loaded without CORS taint
+    const img = pipImageRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      const imgAspect = img.naturalWidth / img.naturalHeight;
+      const boxAspect = w / h;
+      let drawW = w;
+      let drawH = h;
+      let drawX = 0;
+      let drawY = 0;
+      if (imgAspect > boxAspect) {
+        drawW = h * imgAspect;
+        drawX = (w - drawW) / 2;
+      } else {
+        drawH = w / imgAspect;
+        drawY = (h - drawH) / 2;
+      }
+      ctx.drawImage(img, drawX, drawY, drawW, drawH);
+      const grad = ctx.createLinearGradient(0, h * 0.42, 0, h);
+      grad.addColorStop(0, 'rgba(0,0,0,0.08)');
+      grad.addColorStop(1, 'rgba(0,0,0,0.88)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+    } else {
+      const grad = ctx.createLinearGradient(0, 0, w, h);
+      grad.addColorStop(0, '#141024');
+      grad.addColorStop(1, '#050508');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    // Subtle live pulse dot so frame stays active
+    ctx.fillStyle = playing ? '#a855f7' : '#71717a';
+    const pulse = playing ? 4 + Math.sin(Date.now() / 350) * 1.5 : 4;
+    ctx.beginPath();
+    ctx.arc(28, 28, pulse, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255,255,255,0.86)';
+    ctx.font = '600 16px system-ui, -apple-system, sans-serif';
+    ctx.fillText(playing ? 'Oblivion' : 'Pausado', 44, 34);
+
+    if (trk) {
+      const title = trk.title || 'Oblivion';
+      const artist = trk.artist || '';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 22px system-ui, -apple-system, sans-serif';
+      const maxChars = 36;
+      const clippedTitle = title.length > maxChars ? `${title.slice(0, maxChars - 1)}…` : title;
+      ctx.fillText(clippedTitle, 24, h - 54);
+
+      if (artist) {
+        ctx.fillStyle = 'rgba(255,255,255,0.72)';
+        ctx.font = '500 16px system-ui, -apple-system, sans-serif';
+        const clippedArtist = artist.length > 42 ? `${artist.slice(0, 41)}…` : artist;
+        ctx.fillText(clippedArtist, 24, h - 30);
+      }
+    }
+
+    // Progress bar
+    const barX = 24;
+    const barY = h - 14;
+    const barW = w - 48;
+    const progress = d > 0 ? Math.min(1, Math.max(0, t / d)) : 0;
+    ctx.fillStyle = 'rgba(255,255,255,0.22)';
+    ctx.fillRect(barX, barY, barW, 4);
+    ctx.fillStyle = '#a855f7';
+    ctx.fillRect(barX, barY, barW * progress, 4);
+  }, []);
+
+  const ensurePipBridgeStream = useCallback(() => {
+    if (isAndroidNative || hasIosBridge || typeof document === 'undefined') return null;
+    const video = pipVideoRef.current;
+    if (!video) return null;
+
+    if (!pipCanvasRef.current) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      pipCanvasRef.current = canvas;
+    }
+
+    const canvas = pipCanvasRef.current;
+    drawPipBridgeFrame();
+
+    if (!pipStreamRef.current && typeof (canvas as any).captureStream === 'function') {
+      try {
+        const stream = (canvas as any).captureStream(4) as MediaStream;
+        pipStreamRef.current = stream;
+        if (video.srcObject !== stream) {
+          video.srcObject = stream;
+        }
+        window.requestAnimationFrame(() => {
+          drawPipBridgeFrame();
+          window.requestAnimationFrame(() => drawPipBridgeFrame());
+        });
+      } catch {
+        return null;
+      }
+    }
+    return video;
+  }, [drawPipBridgeFrame, hasIosBridge, isAndroidNative]);
+
+  const requestPip = useCallback(async () => {
+    if (isAndroidNative) {
+      return requestAndroidNativePip();
+    }
+    if (hasIosBridge) {
+      return sendIosNativePlayerCommand({ cmd: 'enterPip' });
+    }
+    const video = ensurePipBridgeStream();
+    if (!video) return false;
+    if (video.paused && isPlayingRef.current) {
+      // Keep play() synchronous without awaiting so iOS/Safari user activation is preserved
+      video.play().catch(() => {});
+    }
+    try {
+      const wkVideo = video as HTMLVideoElement & {
+        webkitSupportsPresentationMode?: (mode: string) => boolean;
+        webkitPresentationMode?: string;
+        webkitSetPresentationMode?: (mode: string) => void;
+      };
+      if (
+        typeof wkVideo.webkitSupportsPresentationMode === 'function' &&
+        wkVideo.webkitSupportsPresentationMode('picture-in-picture') &&
+        wkVideo.webkitPresentationMode !== 'picture-in-picture' &&
+        typeof wkVideo.webkitSetPresentationMode === 'function'
+      ) {
+        wkVideo.webkitSetPresentationMode('picture-in-picture');
+        return true;
+      }
+    } catch {
+      // fallback to standard Picture-in-Picture API below
+    }
+    try {
+      const doc = document as Document & { pictureInPictureEnabled?: boolean; pictureInPictureElement?: Element | null };
+      if (doc.pictureInPictureEnabled && !video.disablePictureInPicture) {
+        if (doc.pictureInPictureElement !== video) {
+          await video.requestPictureInPicture();
+        }
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }, [ensurePipBridgeStream, hasIosBridge, isAndroidNative]);
 
   const clearKickTimers = useCallback(() => {
     kickTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -799,10 +980,11 @@ export const HiddenYouTubeEngine: React.FC = () => {
                 // BUFFERING — active loading toward playback
                 consecutiveErrorsRef.current = 0;
               } else if (st === 2) {
-                // PAUSED
-                const recentlyBackgrounded = Date.now() - lastBackgroundTransitionAtRef.current < 1200;
+                // PAUSED — never honor automatic pauses caused by backgrounding/minimizing/PiP
+                const recentlyBackgrounded = Date.now() - lastBackgroundTransitionAtRef.current < 2500;
                 const justLoaded = Date.now() - lastTrackLoadAtRef.current < 2200;
-                if ((recentlyBackgrounded || justLoaded) && isPlayingRef.current) {
+                const isHidden = typeof document !== 'undefined' && document.visibilityState !== 'visible';
+                if ((isHidden || recentlyBackgrounded || justLoaded) && isPlayingRef.current) {
                   try {
                     callbacksRef.current.applyDesiredVolume(event.target);
                     event.target.playVideo?.();
@@ -878,6 +1060,14 @@ export const HiddenYouTubeEngine: React.FC = () => {
       if (!videoId) return false;
       unlockAudioInGesture();
       setIsAutoplayMuted(false);
+
+      // Prepare & start the persistent PiP bridge <video> inside the user gesture (Web/PWA/iOS Safari)
+      if (!isAndroidNative && !hasIosBridge) {
+        const pipVid = ensurePipBridgeStream();
+        if (pipVid) {
+          pipVid.play().catch(() => {});
+        }
+      }
 
       if (hasIosBridge) {
         if (isSameTrack) {
@@ -960,6 +1150,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
     };
   }, [
     applyDesiredVolume,
+    ensurePipBridgeStream,
     hasIosBridge,
     isIosNative,
     isAndroidNative,
@@ -997,7 +1188,156 @@ export const HiddenYouTubeEngine: React.FC = () => {
     };
   }, [clearKickTimers]);
 
-  // Keep playing when backgrounded / screen locked
+  // Load track artwork into CORS-safe image for the PiP bridge canvas
+  useEffect(() => {
+    if (isAndroidNative || hasIosBridge) return;
+    const artUrl = currentTrack?.highResThumbnail || currentTrack?.thumbnail || '';
+    if (!artUrl || artUrl === pipImageUrlRef.current) {
+      drawPipBridgeFrame();
+      return;
+    }
+    pipImageUrlRef.current = artUrl;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (pipImageUrlRef.current === artUrl) {
+        pipImageRef.current = img;
+        drawPipBridgeFrame();
+      }
+    };
+    img.onerror = () => {
+      if (pipImageUrlRef.current === artUrl) {
+        pipImageRef.current = null;
+        drawPipBridgeFrame();
+      }
+    };
+    img.src = artUrl.startsWith('http')
+      ? `${artUrl}${artUrl.includes('?') ? '&' : '?'}pipcors=1`
+      : artUrl;
+  }, [currentTrack?.thumbnail, currentTrack?.highResThumbnail, drawPipBridgeFrame, hasIosBridge, isAndroidNative]);
+
+  // Keep Web/PWA/iOS Safari PiP bridge <video> synced with playback state & events (never pauses main player)
+  useEffect(() => {
+    if (isAndroidNative || hasIosBridge) return;
+    const video = pipVideoRef.current as (HTMLVideoElement & { autoPictureInPicture?: boolean }) | null;
+    if (!video) return;
+
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', 'true');
+    video.disablePictureInPicture = false;
+    try {
+      video.autoPictureInPicture = true;
+    } catch {
+      // ignore
+    }
+
+    const onEnterPip = () => setIsWebPipActive(true);
+    const onLeavePip = () => {
+      setIsWebPipActive(false);
+      // Keep single YouTube player continuing smoothly when returning from PiP (never pause/reset)
+      if (isPlayingRef.current && playerRef.current && typeof playerRef.current.playVideo === 'function') {
+        try {
+          playerRef.current.playVideo();
+        } catch {
+          // ignore
+        }
+      }
+    };
+    const onWkModeChange = () => {
+      const wkVideo = video as HTMLVideoElement & { webkitPresentationMode?: string };
+      const active = wkVideo.webkitPresentationMode === 'picture-in-picture';
+      setIsWebPipActive(active);
+      if (!active && isPlayingRef.current && playerRef.current && typeof playerRef.current.playVideo === 'function') {
+        try {
+          playerRef.current.playVideo();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    video.addEventListener('enterpictureinpicture', onEnterPip);
+    video.addEventListener('leavepictureinpicture', onLeavePip);
+    video.addEventListener('webkitpresentationmodechanged', onWkModeChange as EventListener);
+    return () => {
+      video.removeEventListener('enterpictureinpicture', onEnterPip);
+      video.removeEventListener('leavepictureinpicture', onLeavePip);
+      video.removeEventListener('webkitpresentationmodechanged', onWkModeChange as EventListener);
+    };
+  }, [hasIosBridge, isAndroidNative]);
+
+  useEffect(() => {
+    if (isAndroidNative || hasIosBridge) return;
+    const video = ensurePipBridgeStream();
+    if (!video) return;
+    if (isPlaying && currentTrack) {
+      video.play().catch(() => {});
+      const id = window.setInterval(drawPipBridgeFrame, 250);
+      return () => window.clearInterval(id);
+    }
+    drawPipBridgeFrame();
+    if (!isWebPipActive) {
+      // Keep canvas frame updated while paused without tearing down srcObject
+      return;
+    }
+  }, [currentTrack, drawPipBridgeFrame, ensurePipBridgeStream, hasIosBridge, isAndroidNative, isPlaying, isWebPipActive]);
+
+  // Listen to explicit PiP requests & Android native PiP/notification events
+  useEffect(() => {
+    const onPipRequest = () => {
+      void requestPip();
+    };
+    const onAndroidPipChange = (ev: Event) => {
+      const active = Boolean((ev as CustomEvent)?.detail?.active);
+      setIsAndroidPipActive(active);
+    };
+    const onAndroidPlaybackAction = (ev: Event) => {
+      const action = (ev as CustomEvent)?.detail?.action;
+      if (action === 'play' && !isPlayingRef.current) {
+        togglePlayPause();
+      } else if (action === 'pause' && isPlayingRef.current) {
+        togglePlayPause();
+      } else if (action === 'toggle') {
+        togglePlayPause();
+      } else if (action === 'stop' && isPlayingRef.current) {
+        togglePlayPause();
+      } else if (action === 'next') {
+        nextTrack();
+      } else if (action === 'previous') {
+        previousTrack();
+      }
+    };
+
+    window.addEventListener('oblivion-request-pip', onPipRequest);
+    window.addEventListener('oblivion-pip-change', onAndroidPipChange);
+    window.addEventListener('oblivion-native-playback-action', onAndroidPlaybackAction);
+    return () => {
+      window.removeEventListener('oblivion-request-pip', onPipRequest);
+      window.removeEventListener('oblivion-pip-change', onAndroidPipChange);
+      window.removeEventListener('oblivion-native-playback-action', onAndroidPlaybackAction);
+    };
+  }, [nextTrack, previousTrack, requestPip, togglePlayPause]);
+
+  // Sync Android native foreground service + auto-PiP state
+  useEffect(() => {
+    if (!isAndroidNative) return;
+    syncAndroidNativePlayback(
+      Boolean(isPlaying && currentTrack),
+      currentTrack?.title || 'Oblivion',
+      currentTrack?.artist || '',
+      currentTrack?.highResThumbnail || currentTrack?.thumbnail || ''
+    );
+  }, [
+    isAndroidNative,
+    isPlaying,
+    currentTrack?.id,
+    currentTrack?.title,
+    currentTrack?.artist,
+    currentTrack?.thumbnail,
+    currentTrack?.highResThumbnail,
+  ]);
+
+  // Keep playing (and auto-attempt PiP on Web/PWA/iOS Safari) when backgrounded / screen locked — NEVER pause!
   useEffect(() => {
     const resumeIfPlaying = () => {
       lastBackgroundTransitionAtRef.current = Date.now();
@@ -1022,17 +1362,32 @@ export const HiddenYouTubeEngine: React.FC = () => {
       attemptPlay();
       setTimeout(attemptPlay, 150);
       setTimeout(attemptPlay, 450);
+      setTimeout(attemptPlay, 900);
     };
 
-    document.addEventListener('visibilitychange', resumeIfPlaying);
-    window.addEventListener('pagehide', resumeIfPlaying);
+    const handleVisibilityChange = () => {
+      resumeIfPlaying();
+      if (document.hidden && isPlayingRef.current && !isAndroidNative && !hasIosBridge) {
+        void requestPip();
+      }
+    };
+
+    const handlePageHide = () => {
+      resumeIfPlaying();
+      if (isPlayingRef.current && !isAndroidNative && !hasIosBridge) {
+        void requestPip();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('blur', resumeIfPlaying);
     return () => {
-      document.removeEventListener('visibilitychange', resumeIfPlaying);
-      window.removeEventListener('pagehide', resumeIfPlaying);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('blur', resumeIfPlaying);
     };
-  }, [isNative, hasIosBridge]);
+  }, [hasIosBridge, isAndroidNative, isNative, requestPip]);
 
   // Sync track changes (fallback path when not already loaded synchronously by gesture handler)
   useEffect(() => {
@@ -1166,55 +1521,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
     clearKickTimers,
   ]);
 
-  // Android native MediaSession integration (lock screen, Bluetooth, notification controls)
-  useEffect(() => {
-    if (!isAndroidNative || typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-    const ms = navigator.mediaSession;
-    if (!currentTrack) {
-      ms.metadata = null;
-      ms.playbackState = 'none';
-      return;
-    }
-    try {
-      if (typeof MediaMetadata !== 'undefined') {
-        const art = currentTrack.highResThumbnail || currentTrack.thumbnail;
-        ms.metadata = new MediaMetadata({
-          title: currentTrack.title,
-          artist: currentTrack.artist || 'Oblivion',
-          album: 'Oblivion',
-          artwork: art ? [{ src: art, sizes: '512x512', type: 'image/jpeg' }] : [],
-        });
-      }
-      ms.playbackState = isPlaying ? 'playing' : 'paused';
-      ms.setActionHandler('play', () => {
-        if (!isPlayingRef.current) togglePlayPause();
-      });
-      ms.setActionHandler('pause', () => {
-        if (isPlayingRef.current) togglePlayPause();
-      });
-      ms.setActionHandler('nexttrack', () => nextTrack());
-      ms.setActionHandler('previoustrack', () => previousTrack());
-      ms.setActionHandler('seekto', (details) => {
-        if (typeof details.seekTime === 'number' && isFinite(details.seekTime)) {
-          seek(details.seekTime);
-        }
-      });
-    } catch {
-      // ignore MediaSession errors
-    }
-  }, [
-    isAndroidNative,
-    currentTrack?.id,
-    currentTrack?.title,
-    currentTrack?.artist,
-    currentTrack?.thumbnail,
-    currentTrack?.highResThumbnail,
-    isPlaying,
-    togglePlayPause,
-    nextTrack,
-    previousTrack,
-    seek,
-  ]);
+  // MediaSession is centrally synchronized in AudioContext.tsx (single source of truth with seekbackward/seekforward/positionState).
 
   // Progress timer for Web & Android iframe
   useEffect(() => {
@@ -1244,11 +1551,22 @@ export const HiddenYouTubeEngine: React.FC = () => {
 
   const isWebVideoVisible = Boolean(
     currentTrack &&
-      videoSlotRect?.visible &&
+      (videoSlotRect?.visible || isAndroidPipActive) &&
       !hasIosBridge &&
       !waitingForIosBridge &&
       !(isAndroidNative && androidAudioFallbackForId === currentTrack.id)
   );
+
+  // Clear stale drag transform when video shell switches to parked/Audio mode or Android PiP
+  useEffect(() => {
+    const el = ytMountRef.current;
+    if (!el) return;
+    if (!isWebVideoVisible || isAndroidPipActive) {
+      el.style.transform = '';
+      el.style.transition = '';
+      el.style.transformOrigin = '';
+    }
+  }, [isWebVideoVisible, isAndroidPipActive]);
 
   return (
     <>
@@ -1262,26 +1580,48 @@ export const HiddenYouTubeEngine: React.FC = () => {
         />
       )}
 
-      {/* Single persistent YouTube player shell kept alive at real dimensions so browsers never throttle autoplay */}
+      {/* Persistent <video> PiP bridge for Web/PWA/iOS Safari (real playing video, never display:none/visibility:hidden) */}
+      {!isAndroidNative && !hasIosBridge && (
+        <video
+          ref={pipVideoRef}
+          playsInline
+          preload="auto"
+          className="fixed bottom-0 left-0 w-[160px] h-[90px] opacity-[0.002] pointer-events-none z-[-2]"
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Single persistent YouTube player shell kept alive in the exact same DOM node (never recreated or moved on drag/open/close/Audio↔Video) */}
       {activeWebIframeMount && (
         <div
+          id="oblivion-yt-shell"
           ref={ytMountRef}
           className={
-            isWebVideoVisible
-              ? 'oblivion-yt-wrapper fixed z-[55] overflow-hidden bg-black'
-              : 'oblivion-yt-wrapper fixed bottom-0 right-0 pointer-events-none opacity-[0.001] z-[-1] w-[320px] h-[180px] overflow-hidden'
+            isAndroidPipActive
+              ? 'oblivion-yt-wrapper fixed inset-0 w-screen h-screen z-[9999] overflow-hidden bg-black'
+              : isWebVideoVisible
+                ? 'oblivion-yt-wrapper fixed z-[55] overflow-hidden bg-black'
+                : 'oblivion-yt-wrapper fixed bottom-0 right-0 pointer-events-none z-[-1] w-[320px] h-[180px] overflow-hidden'
           }
           style={
-            isWebVideoVisible && videoSlotRect
-              ? {
-                  top: `${videoSlotRect.top}px`,
-                  left: `${videoSlotRect.left}px`,
-                  width: `${videoSlotRect.width}px`,
-                  height: `${videoSlotRect.height}px`,
-                  borderRadius: `${videoSlotRect.radius ?? 24}px`,
-                  clipPath: videoSlotRect.clipPath || undefined,
-                }
-              : undefined
+            isAndroidPipActive
+              ? { borderRadius: 0, visibility: 'visible', opacity: 1 }
+              : isWebVideoVisible && videoSlotRect
+                ? {
+                    top: `${videoSlotRect.top}px`,
+                    left: `${videoSlotRect.left}px`,
+                    width: `${videoSlotRect.width}px`,
+                    height: `${videoSlotRect.height}px`,
+                    borderRadius: `${videoSlotRect.radius ?? 24}px`,
+                    clipPath: videoSlotRect.clipPath || undefined,
+                    transformOrigin: '0 0',
+                    visibility: 'visible',
+                  }
+                : {
+                    visibility: 'hidden',
+                    opacity: 0.001,
+                    pointerEvents: 'none',
+                  }
           }
           aria-hidden={!isWebVideoVisible}
         />

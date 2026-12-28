@@ -218,12 +218,50 @@ body.mode-light {
 }
 
 /* Ensure single Web YouTube iframe fills its slot cleanly in Video/PiP mode */
+.oblivion-yt-wrapper {
+  will-change: transform, opacity;
+}
+
 .oblivion-yt-wrapper > div,
 .oblivion-yt-wrapper iframe {
   width: 100% !important;
   height: 100% !important;
   border: 0;
   display: block;
+}
+
+.oblivion-sheet {
+  transform: translate3d(0, var(--drag-y, 0px), 0);
+  will-change: transform, opacity;
+}
+
+.oblivion-sheet.soltando {
+  transition:
+    transform 320ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 320ms ease,
+    border-radius 320ms ease;
+}
+
+.oblivion-backdrop.soltando {
+  transition: opacity 320ms ease;
+}
+
+.oblivion-video-shield {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: none;
+  background: transparent;
+  pointer-events: none;
+}
+
+.oblivion-sheet.arrastando .oblivion-video-shield {
+  display: block;
+  pointer-events: auto;
+}
+
+.oblivion-sheet.arrastando {
+  touch-action: none;
 }
 
 /* Fixed iOS-style blurred header with smooth fade (no hard divider) */
@@ -305,4 +343,45 @@ body.mode-light {
   animation: fadeIn 0.14s cubic-bezier(0.22, 1, 0.36, 1);
   contain: layout style;
 }
+
+.text-accent {
+  color: var(--accent);
+}
+
+/* iOS Liquid Glass Floating Navigation */
+.liquid-glass {
+  background: rgba(255, 255, 255, 0.62);
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    0 12px 34px rgba(15, 23, 42, 0.14),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.9),
+    inset 0 -1px 0.5px rgba(15, 23, 42, 0.05);
+}
+
+.dark .liquid-glass {
+  background: rgba(20, 28, 46, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    0 16px 40px rgba(0, 0, 0, 0.52),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0.5px rgba(0, 0, 0, 0.35);
+}
+
+.liquid-glass-pill {
+  background: rgba(255, 255, 255, 0.85);
+  box-shadow:
+    0 4px 14px rgba(15, 23, 42, 0.1),
+    inset 0 1px 0.5px rgba(255, 255, 255, 1);
+  transition: transform 320ms cubic-bezier(0.22, 1.2, 0.36, 1);
+}
+
+.dark .liquid-glass-pill {
+  background: rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 4px 16px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.25);
+}
+
 
