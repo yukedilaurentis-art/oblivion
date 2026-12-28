@@ -14,8 +14,16 @@ import { extractYouTubeId, fetchLatestChannelVideo, getYouTubeThumbnail, searchY
 import { isCapacitorNative } from '../utils/native';
 import { ChannelModal } from '../components/modals/ChannelModal';
 import {
+  auth,
   subscribeToAuth,
   signInWithGoogle,
+  consumeGoogleRedirectResult,
+  mapGoogleAuthError,
+  signInWithUsername,
+  signUpWithUsername,
+  completeGoogleUsernameSetup,
+  hasPasswordProvider,
+  hasGoogleProvider,
   signOutAccount,
   loadOrCreateUserProfile,
   fetchUserLibraryData,
@@ -140,7 +148,14 @@ interface AudioContextType {
   authReady: boolean;
   userProfile: UserProfile | null;
   setUserProfile: React.Dispatch<React.SetStateAction<UserProfile | null>>;
+  hasPassword: boolean;
+  hasGoogle: boolean;
+  needsGoogleUsername: boolean;
+  refreshAuthProviders: () => void;
   loginGoogle: () => Promise<void>;
+  loginWithUsername: (username: string, password: string) => Promise<void>;
+  registerWithUsername: (displayName: string, username: string, password: string) => Promise<void>;
+  finishGoogleUsername: (displayName: string, username: string) => Promise<void>;
   logoutGoogle: () => Promise<void>;
   authError: string | null;
   clearAuthError: () => void;
@@ -339,6 +354,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isProfileScreenOpen, setIsProfileScreenOpen] = useState<boolean>(false);
+  const [hasPassword, setHasPassword] = useState<boolean>(false);
+  const [hasGoogle, setHasGoogle] = useState<boolean>(false);
+  const [needsGoogleUsername, setNeedsGoogleUsername] = useState<boolean>(false);
 
   const activeUid = firebaseUser?.uid || 'guest';
   const activeUidRef = useRef<string>(activeUid);
@@ -404,10 +422,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const unsub = subscribeToAuth(async (user) => {
       cleanupPlaylistSub();
       setFirebaseUser(user);
+      setHasPassword(hasPasswordProvider(user));
+      setHasGoogle(hasGoogleProvider(user));
       const uid = user?.uid || 'guest';
 
       if (!user) {
         setUserProfile(null);
+        setNeedsGoogleUsername(false);
         setIsProfileScreenOpen(false);
         setFavorites(dedupeTracks(readJson<Track[]>(userStorageKey('favorites', 'guest'), [])));
         setHistory(dedupeHistory(readJson<HistoryItem[]>(userStorageKey('history', 'guest'), [])));
@@ -428,6 +449,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const profile = await loadOrCreateUserProfile(uid);
         if (activeUidRef.current === uid) {
           setUserProfile(profile);
+          setNeedsGoogleUsername(!profile.username?.trim());
         }
         const remote = await fetchUserLibraryData(uid);
         if (activeUidRef.current === uid) {
@@ -489,23 +511,60 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, []);
 
+  const refreshAuthProviders = useCallback(() => {
+    const user = auth.currentUser;
+    setFirebaseUser(user);
+    setHasPassword(hasPasswordProvider(user));
+    setHasGoogle(hasGoogleProvider(user));
+  }, []);
+
+  useEffect(() => {
+    consumeGoogleRedirectResult().catch((err) => {
+      if (err instanceof Error && err.message) {
+        setAuthError(err.message);
+      }
+    });
+  }, []);
+
   const loginGoogle = useCallback(async () => {
     setAuthError(null);
     try {
       await signInWithGoogle();
     } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        return;
-      }
-      setAuthError('Não foi possível entrar com Google.');
+      const msg = mapGoogleAuthError(err);
+      if (msg) setAuthError(msg);
     }
+  }, []);
+
+  const loginWithUsername = useCallback(async (username: string, password: string) => {
+    setAuthError(null);
+    await signInWithUsername(username, password);
+  }, []);
+
+  const registerWithUsername = useCallback(
+    async (displayName: string, username: string, password: string) => {
+      setAuthError(null);
+      const profile = await signUpWithUsername(displayName, username, password);
+      setUserProfile(profile);
+      setNeedsGoogleUsername(false);
+      refreshAuthProviders();
+    },
+    [refreshAuthProviders]
+  );
+
+  const finishGoogleUsername = useCallback(async (displayName: string, username: string) => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) throw new Error('Você precisa estar conectado.');
+    const saved = await completeGoogleUsernameSetup(uid, displayName, username);
+    setUserProfile(saved);
+    setNeedsGoogleUsername(false);
   }, []);
 
   const logoutGoogle = useCallback(async () => {
     setAuthError(null);
     try {
       await signOutAccount();
+      setNeedsGoogleUsername(false);
       setIsProfileScreenOpen(false);
     } catch {
       setAuthError('Erro ao sair da conta.');
@@ -1624,7 +1683,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       authReady,
       userProfile,
       setUserProfile,
+      hasPassword,
+      hasGoogle,
+      needsGoogleUsername,
+      refreshAuthProviders,
       loginGoogle,
+      loginWithUsername,
+      registerWithUsername,
+      finishGoogleUsername,
       logoutGoogle,
       authError,
       clearAuthError,
@@ -1716,7 +1782,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       firebaseUser,
       authReady,
       userProfile,
+      hasPassword,
+      hasGoogle,
+      needsGoogleUsername,
+      refreshAuthProviders,
       loginGoogle,
+      loginWithUsername,
+      registerWithUsername,
+      finishGoogleUsername,
       logoutGoogle,
       authError,
       clearAuthError,

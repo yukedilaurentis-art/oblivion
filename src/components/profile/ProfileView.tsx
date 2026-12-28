@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import {
   ChevronLeft,
-  Pencil,
+  Settings,
   Play,
   ListMusic,
   Clock,
@@ -17,10 +17,10 @@ import { SmartThumbnail } from '../common/SmartThumbnail';
 
 interface ProfileViewProps {
   onBack: () => void;
-  onEdit: () => void;
+  onOpenSettings: () => void;
 }
 
-export const ProfileView: React.FC<ProfileViewProps> = ({ onBack, onEdit }) => {
+export const ProfileView: React.FC<ProfileViewProps> = ({ onBack, onOpenSettings }) => {
   const {
     firebaseUser,
     userProfile,
@@ -93,11 +93,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onBack, onEdit }) => {
 
           <button
             type="button"
-            onClick={onEdit}
-            aria-label="Editar perfil"
+            onClick={onOpenSettings}
+            aria-label="Configurações da conta"
             className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md border border-white/20 text-white flex items-center justify-center active:scale-95 transition-transform"
           >
-            <Pencil className="w-4 h-4" />
+            <Settings className="w-4 h-4" />
           </button>
         </div>
 

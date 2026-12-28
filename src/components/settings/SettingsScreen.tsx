@@ -2,6 +2,8 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useAudio, ACCENT_COLORS } from '../../context/AudioContext';
 import { ProfileView } from '../profile/ProfileView';
 import { EditProfileView } from '../profile/EditProfileView';
+import { AccountSettingsView } from '../profile/AccountSettingsView';
+import { AuthModal, type AuthModalMode } from '../auth/AuthModal';
 import { DEFAULT_IMAGE_POSITION } from '../../services/firebase';
 import { OblivionIcon } from '../common/OblivionIcon';
 import { FixedScreenHeader } from '../navigation/FixedScreenHeader';
@@ -36,6 +38,7 @@ const SettingsScreenInner: React.FC<SettingsScreenProps> = ({ isActive = true })
     loginGoogle,
     authError,
     clearAuthError,
+    needsGoogleUsername,
     isProfileScreenOpen,
     setIsProfileScreenOpen,
     themeSettings,
@@ -46,8 +49,9 @@ const SettingsScreenInner: React.FC<SettingsScreenProps> = ({ isActive = true })
     playTrack,
   } = useAudio();
 
-  const [profileScreen, setProfileScreen] = useState<'none' | 'view' | 'edit'>('none');
+  const [profileScreen, setProfileScreen] = useState<'none' | 'view' | 'edit' | 'account-settings'>('none');
   const [signingIn, setSigningIn] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<AuthModalMode | null>(null);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showPrefsModal, setShowPrefsModal] = useState(false);
   const [topicDraft, setTopicDraft] = useState(themeSettings.contentTopic || '');
@@ -79,7 +83,7 @@ const SettingsScreenInner: React.FC<SettingsScreenProps> = ({ isActive = true })
     });
   }, [history]);
 
-  const openProfile = (mode: 'view' | 'edit') => {
+  const openProfile = (mode: 'view' | 'edit' | 'account-settings') => {
     setProfileScreen(mode);
     setIsProfileScreenOpen(true);
   };
@@ -136,7 +140,17 @@ const SettingsScreenInner: React.FC<SettingsScreenProps> = ({ isActive = true })
     return (
       <ProfileView
         onBack={closeProfile}
-        onEdit={() => openProfile('edit')}
+        onOpenSettings={() => openProfile('account-settings')}
+      />
+    );
+  }
+
+  if (profileScreen === 'account-settings' && firebaseUser) {
+    return (
+      <AccountSettingsView
+        onBack={() => openProfile('view')}
+        onOpenPersonalData={() => openProfile('edit')}
+        onSignedOut={closeProfile}
       />
     );
   }
@@ -144,7 +158,7 @@ const SettingsScreenInner: React.FC<SettingsScreenProps> = ({ isActive = true })
   if (profileScreen === 'edit' && firebaseUser) {
     return (
       <EditProfileView
-        onCancel={() => openProfile('view')}
+        onCancel={() => openProfile('account-settings')}
         onSaved={() => openProfile('view')}
       />
     );
@@ -211,7 +225,7 @@ const SettingsScreenInner: React.FC<SettingsScreenProps> = ({ isActive = true })
             <ChevronRight className={`w-5 h-5 shrink-0 ${mutedText}`} />
           </button>
         ) : (
-          <div className="flex items-center justify-between gap-3">
+          <div className="space-y-3">
             <div className="flex items-center gap-3 min-w-0">
               <div
                 className={`w-12 h-12 rounded-full shrink-0 border flex items-center justify-center ${
@@ -223,21 +237,35 @@ const SettingsScreenInner: React.FC<SettingsScreenProps> = ({ isActive = true })
               <p className={`text-sm font-bold truncate ${titleText}`}>{accountDisplayName}</p>
             </div>
 
-            <button
-              type="button"
-              onClick={handleGoogleLogin}
-              disabled={!authReady || signingIn}
-              className="liquid-glass-btn-active min-h-[42px] px-4 rounded-full text-xs font-bold transition-transform active:scale-95 disabled:opacity-50 shrink-0 whitespace-nowrap"
-            >
-              {signingIn ? 'Entrando...' : 'Entrar com Google'}
-            </button>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  clearAuthError();
+                  setAuthModalMode('login');
+                }}
+                disabled={!authReady || signingIn}
+                className="liquid-glass-btn min-h-[42px] px-3 rounded-full text-xs font-bold transition-transform active:scale-95 disabled:opacity-50 whitespace-nowrap"
+              >
+                Entrar
+              </button>
+
+              <button
+                type="button"
+                onClick={handleGoogleLogin}
+                disabled={!authReady || signingIn}
+                className="liquid-glass-btn-active min-h-[42px] px-3 rounded-full text-xs font-bold transition-transform active:scale-95 disabled:opacity-50 whitespace-nowrap"
+              >
+                {signingIn ? 'Entrando...' : 'Entrar com Google'}
+              </button>
+            </div>
           </div>
         )}
 
         {authError && (
-          <div className="flex items-center gap-2 text-xs text-rose-500 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span className="truncate">{authError}</span>
+          <div className="flex items-start gap-2 text-xs text-rose-500 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="leading-relaxed">{authError}</span>
           </div>
         )}
       </div>
@@ -606,6 +634,13 @@ const SettingsScreenInner: React.FC<SettingsScreenProps> = ({ isActive = true })
           </div>
         </div>
       )}
+
+      {/* MODAL: LOGIN / CRIAR CONTA / ESCOLHER @USUÁRIO DO GOOGLE */}
+      <AuthModal
+        isOpen={authModalMode !== null || Boolean(firebaseUser && needsGoogleUsername)}
+        initialMode={firebaseUser && needsGoogleUsername ? 'google-username' : authModalMode || 'login'}
+        onClose={() => setAuthModalMode(null)}
+      />
     </div>
   );
 };

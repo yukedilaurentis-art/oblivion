@@ -10,10 +10,6 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
     function isOwner(uid) {
       return isSignedIn() && request.auth.uid == uid;
     }
@@ -76,10 +72,17 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAuthEmail(val) {
+      return val is string
+        && val.size() <= 80
+        && (val == '' || val.matches('^u_[a-f0-9]{16,32}@users\\.oblivion\\.app$'));
+    }
+
     function isValidUsernameClaim(data) {
       return data.keys().hasAll(['uid', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'authEmail', 'createdAt'])
         && data.uid is string && data.uid == request.auth.uid
+        && (!('authEmail' in data) || isValidAuthEmail(data.authEmail))
         && data.createdAt is timestamp;
     }
 
@@ -122,7 +125,7 @@ service cloud.firestore {
           'hapticFeedback', 'visualizerEnabled', 'followedChannels', 'updatedAt'
         ])
         && data.ownerUid is string && data.ownerUid == uid && data.ownerUid == request.auth.uid
-        && data.mode in ['amoled', 'dark', 'light']
+        && data.mode in ['amoled', 'amoled_black', 'dark', 'light']
         && data.accentColorId is string && data.accentColorId.size() <= 32
         && data.contentTopic is string && data.contentTopic.size() <= 80
         && data.autoPlayNext is bool
@@ -148,7 +151,7 @@ service cloud.firestore {
     match /users/{uid} {
       allow get: if isValidId(uid) && isOwner(uid);
 
-      allow create: if isVerified()
+      allow create: if isSignedIn()
         && isValidId(uid)
         && isOwner(uid)
         && isValidUserProfile(incoming(), uid)
@@ -156,7 +159,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && hasAtomicUsernameLink(uid, incoming().username);
 
-      allow update: if isVerified()
+      allow update: if isSignedIn()
         && isValidId(uid)
         && isOwner(uid)
         && isValidUserProfile(incoming(), uid)
@@ -170,21 +173,21 @@ service cloud.firestore {
         ])
         && hasAtomicUsernameLink(uid, incoming().username);
 
-      allow delete: if isVerified() && isValidId(uid) && isOwner(uid);
+      allow delete: if isSignedIn() && isValidId(uid) && isOwner(uid);
 
       // Favorites subcollection (deduplicated by trackId)
       match /favorites/{trackId} {
         allow get: if isValidId(uid) && isValidId(trackId) && isOwner(uid);
         allow list: if isOwner(uid) && resource.data.ownerUid == request.auth.uid;
 
-        allow create: if isVerified()
+        allow create: if isSignedIn()
           && isValidId(uid)
           && isValidId(trackId)
           && isOwner(uid)
           && isValidSavedTrack(incoming(), uid, trackId)
           && exists(/databases/$(database)/documents/users/$(uid));
 
-        allow update: if isVerified()
+        allow update: if isSignedIn()
           && isValidId(uid)
           && isValidId(trackId)
           && isOwner(uid)
@@ -195,7 +198,7 @@ service cloud.firestore {
             'title', 'artist', 'duration', 'durationFormatted', 'thumbnail', 'category', 'addedAt', 'playedAt'
           ]);
 
-        allow delete: if isVerified() && isValidId(uid) && isValidId(trackId) && isOwner(uid);
+        allow delete: if isSignedIn() && isValidId(uid) && isValidId(trackId) && isOwner(uid);
       }
 
       // History subcollection (deduplicated by trackId)
@@ -203,14 +206,14 @@ service cloud.firestore {
         allow get: if isValidId(uid) && isValidId(trackId) && isOwner(uid);
         allow list: if isOwner(uid) && resource.data.ownerUid == request.auth.uid;
 
-        allow create: if isVerified()
+        allow create: if isSignedIn()
           && isValidId(uid)
           && isValidId(trackId)
           && isOwner(uid)
           && isValidSavedTrack(incoming(), uid, trackId)
           && exists(/databases/$(database)/documents/users/$(uid));
 
-        allow update: if isVerified()
+        allow update: if isSignedIn()
           && isValidId(uid)
           && isValidId(trackId)
           && isOwner(uid)
@@ -221,7 +224,7 @@ service cloud.firestore {
             'title', 'artist', 'duration', 'durationFormatted', 'thumbnail', 'category', 'addedAt', 'playedAt'
           ]);
 
-        allow delete: if isVerified() && isValidId(uid) && isValidId(trackId) && isOwner(uid);
+        allow delete: if isSignedIn() && isValidId(uid) && isValidId(trackId) && isOwner(uid);
       }
 
       // Playlists subcollection
@@ -229,14 +232,14 @@ service cloud.firestore {
         allow get: if isValidId(uid) && isValidId(playlistId) && isOwner(uid);
         allow list: if isOwner(uid) && resource.data.ownerUid == request.auth.uid;
 
-        allow create: if isVerified()
+        allow create: if isSignedIn()
           && isValidId(uid)
           && isValidId(playlistId)
           && isOwner(uid)
           && isValidPlaylist(incoming(), uid, playlistId)
           && exists(/databases/$(database)/documents/users/$(uid));
 
-        allow update: if isVerified()
+        allow update: if isSignedIn()
           && isValidId(uid)
           && isValidId(playlistId)
           && isOwner(uid)
@@ -248,14 +251,14 @@ service cloud.firestore {
             'title', 'description', 'coverGradient', 'coverImage', 'tracks', 'updatedAt'
           ]);
 
-        allow delete: if isVerified() && isValidId(uid) && isValidId(playlistId) && isOwner(uid);
+        allow delete: if isSignedIn() && isValidId(uid) && isValidId(playlistId) && isOwner(uid);
       }
 
       // Settings subcollection (prefs document only)
       match /settings/{docId} {
         allow get: if isValidId(uid) && docId == 'prefs' && isOwner(uid);
 
-        allow create: if isVerified()
+        allow create: if isSignedIn()
           && isValidId(uid)
           && docId == 'prefs'
           && isOwner(uid)
@@ -263,7 +266,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/users/$(uid));
 
-        allow update: if isVerified()
+        allow update: if isSignedIn()
           && isValidId(uid)
           && docId == 'prefs'
           && isOwner(uid)
@@ -276,22 +279,30 @@ service cloud.firestore {
             'visualizerEnabled', 'followedChannels', 'updatedAt'
           ]);
 
-        allow delete: if isVerified() && isValidId(uid) && docId == 'prefs' && isOwner(uid);
+        allow delete: if isSignedIn() && isValidId(uid) && docId == 'prefs' && isOwner(uid);
       }
     }
 
-    // Atomic username uniqueness registry (no list)
+    // Atomic username uniqueness registry (single-doc get only for login/availability, NO list)
     match /usernames/{username} {
-      allow get: if isVerified() && isValidUsernameId(username);
+      allow get: if isValidUsernameId(username);
 
-      allow create: if isVerified()
+      allow create: if isSignedIn()
         && isValidUsernameId(username)
         && isValidUsernameClaim(incoming())
         && incoming().createdAt == request.time
         && !exists(/databases/$(database)/documents/usernames/$(username))
         && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
 
-      allow delete: if isVerified()
+      allow update: if isSignedIn()
+        && isValidUsernameId(username)
+        && isValidUsernameClaim(incoming())
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['authEmail']);
+
+      allow delete: if isSignedIn()
         && isValidUsernameId(username)
         && existing().uid == request.auth.uid;
     }

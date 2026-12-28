@@ -87,6 +87,12 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "authEmail": {
+          "type": "string",
+          "description": "Immutable synthetic internal auth email for username/password login (never a real user email).",
+          "maxLength": 80,
+          "pattern": "^(|u_[a-f0-9]{16,32}@users\\.oblivion\\.app)$"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -195,7 +201,7 @@
         },
         "mode": {
           "type": "string",
-          "enum": ["amoled", "dark", "light"]
+          "enum": ["amoled", "amoled_black", "dark", "light"]
         },
         "accentColorId": {
           "type": "string",
