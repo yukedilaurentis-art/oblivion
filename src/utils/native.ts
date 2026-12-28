@@ -96,3 +96,71 @@ export function requestAndroidNativePip(): boolean {
   }
 }
 
+export function isStandaloneDisplayMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const nav = window.navigator as Navigator & { standalone?: boolean };
+    if (nav.standalone === true) return true;
+    if (typeof window.matchMedia === 'function') {
+      return window.matchMedia('(display-mode: standalone)').matches;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function isPipSupported(): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+
+  // Native iOS (.ipa) uses AVPictureInPictureController in OblivionNativePlayer
+  if (getIosNativePlayerHandler()) return true;
+
+  const native = isCapacitorNative();
+  if (native && !isIosDevice()) {
+    const bridge = getAndroidNativeBridge();
+    if (!bridge) return false;
+    if (typeof bridge.isPipSupported === 'function') {
+      try {
+        return Boolean(bridge.isPipSupported());
+      } catch {
+        return false;
+      }
+    }
+    return typeof bridge.enterPip === 'function';
+  }
+
+  // iOS Home Screen standalone PWA blocks WebKit canvas/DOM PiP when minimizing
+  if (!native && isIosDevice() && isStandaloneDisplayMode()) {
+    return false;
+  }
+
+  // Web PiP bridge uses canvas.captureStream -> <video>
+  const hasCaptureStream =
+    typeof HTMLCanvasElement !== 'undefined' &&
+    typeof (HTMLCanvasElement.prototype as any).captureStream === 'function';
+  if (!hasCaptureStream) return false;
+
+  const doc = document as Document & { pictureInPictureEnabled?: boolean };
+  if (
+    doc.pictureInPictureEnabled &&
+    typeof HTMLVideoElement !== 'undefined' &&
+    typeof HTMLVideoElement.prototype.requestPictureInPicture === 'function'
+  ) {
+    return true;
+  }
+
+  try {
+    const probe = document.createElement('video') as HTMLVideoElement & {
+      webkitSupportsPresentationMode?: (mode: string) => boolean;
+      webkitSetPresentationMode?: (mode: string) => void;
+    };
+    return (
+      typeof probe.webkitSupportsPresentationMode === 'function' &&
+      typeof probe.webkitSetPresentationMode === 'function' &&
+      probe.webkitSupportsPresentationMode('picture-in-picture')
+    );
+  } catch {
+    return false;
+  }
+}

@@ -321,48 +321,86 @@ export const HiddenYouTubeEngine: React.FC = () => {
     return video;
   }, [drawPipBridgeFrame, hasIosBridge, isAndroidNative]);
 
-  const requestPip = useCallback(async () => {
+  const requestPip = useCallback(async (manual = false) => {
+    const notifyStatus = (ok: boolean, reason?: string) => {
+      if (manual) {
+        window.dispatchEvent(new CustomEvent('oblivion-pip-status', { detail: { ok, reason } }));
+      }
+    };
+
     if (isAndroidNative) {
-      return requestAndroidNativePip();
+      const ok = requestAndroidNativePip();
+      notifyStatus(ok, ok ? undefined : 'unsupported');
+      return ok;
     }
     if (hasIosBridge) {
-      return sendIosNativePlayerCommand({ cmd: 'enterPip' });
+      const ok = sendIosNativePlayerCommand({ cmd: 'enterPip' });
+      if (!ok) notifyStatus(false, 'unsupported');
+      return ok;
     }
     const video = ensurePipBridgeStream();
-    if (!video) return false;
-    if (video.paused && isPlayingRef.current) {
+    if (!video) {
+      notifyStatus(false, 'unsupported');
+      return false;
+    }
+    if (video.paused) {
       // Keep play() synchronous without awaiting so iOS/Safari user activation is preserved
       video.play().catch(() => {});
     }
-    try {
-      const wkVideo = video as HTMLVideoElement & {
-        webkitSupportsPresentationMode?: (mode: string) => boolean;
-        webkitPresentationMode?: string;
-        webkitSetPresentationMode?: (mode: string) => void;
-      };
-      if (
-        typeof wkVideo.webkitSupportsPresentationMode === 'function' &&
-        wkVideo.webkitSupportsPresentationMode('picture-in-picture') &&
-        wkVideo.webkitPresentationMode !== 'picture-in-picture' &&
-        typeof wkVideo.webkitSetPresentationMode === 'function'
-      ) {
-        wkVideo.webkitSetPresentationMode('picture-in-picture');
-        return true;
-      }
-    } catch {
-      // fallback to standard Picture-in-Picture API below
-    }
+
+    const wkVideo = video as HTMLVideoElement & {
+      webkitSupportsPresentationMode?: (mode: string) => boolean;
+      webkitPresentationMode?: string;
+      webkitSetPresentationMode?: (mode: string) => void;
+    };
+    const hasSafariWkPip =
+      typeof wkVideo.webkitSupportsPresentationMode === 'function' &&
+      typeof wkVideo.webkitSetPresentationMode === 'function' &&
+      wkVideo.webkitSupportsPresentationMode('picture-in-picture');
+
+    // 1. Standard Picture-in-Picture API
     try {
       const doc = document as Document & { pictureInPictureEnabled?: boolean; pictureInPictureElement?: Element | null };
-      if (doc.pictureInPictureEnabled && !video.disablePictureInPicture) {
-        if (doc.pictureInPictureElement !== video) {
-          await video.requestPictureInPicture();
+      if (doc.pictureInPictureEnabled && !video.disablePictureInPicture && typeof video.requestPictureInPicture === 'function') {
+        if (doc.pictureInPictureElement === video) {
+          notifyStatus(true);
+          return true;
         }
+        if (video.readyState < 1 && !hasSafariWkPip) {
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              video.removeEventListener('loadedmetadata', finish);
+              resolve();
+            };
+            video.addEventListener('loadedmetadata', finish, { once: true });
+            window.setTimeout(finish, 450);
+          });
+        }
+        if (video.readyState >= 1) {
+          await video.requestPictureInPicture();
+          notifyStatus(true);
+          return true;
+        }
+      }
+    } catch {
+      // fall through to Safari presentation mode
+    }
+
+    // 2. Safari webkitSetPresentationMode fallback (e.g. iOS Safari)
+    try {
+      if (hasSafariWkPip && wkVideo.webkitPresentationMode !== 'picture-in-picture') {
+        wkVideo.webkitSetPresentationMode?.('picture-in-picture');
+        notifyStatus(true);
         return true;
       }
     } catch {
       // ignore
     }
+
+    notifyStatus(false, 'unsupported');
     return false;
   }, [ensurePipBridgeStream, hasIosBridge, isAndroidNative]);
 
@@ -640,6 +678,18 @@ export const HiddenYouTubeEngine: React.FC = () => {
           const s = Number(detail.seconds);
           if (isFinite(s)) seek(s);
         }
+      } else if (detail.type === 'pip') {
+        window.dispatchEvent(
+          new CustomEvent('oblivion-pip-status', {
+            detail: { ok: true, active: Boolean(detail.active), restored: Boolean(detail.restored) },
+          })
+        );
+      } else if (detail.type === 'pipError') {
+        window.dispatchEvent(
+          new CustomEvent('oblivion-pip-status', {
+            detail: { ok: false, reason: detail.reason || 'not_possible' },
+          })
+        );
       } else if (detail.type === 'error') {
         handleFatalTrackError(`ios-native-player:${detail.code}`, detail);
       }
@@ -929,6 +979,8 @@ export const HiddenYouTubeEngine: React.FC = () => {
               try {
                 const iframe = target.getIframe?.();
                 if (iframe) {
+                  iframe.allowFullscreen = true;
+                  iframe.setAttribute('allowfullscreen', '');
                   iframe.setAttribute(
                     'allow',
                     'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share'
@@ -1284,7 +1336,7 @@ export const HiddenYouTubeEngine: React.FC = () => {
   // Listen to explicit PiP requests & Android native PiP/notification events
   useEffect(() => {
     const onPipRequest = () => {
-      void requestPip();
+      void requestPip(true);
     };
     const onAndroidPipChange = (ev: Event) => {
       const active = Boolean((ev as CustomEvent)?.detail?.active);
@@ -1367,14 +1419,14 @@ export const HiddenYouTubeEngine: React.FC = () => {
     const handleVisibilityChange = () => {
       resumeIfPlaying();
       if (document.hidden && isPlayingRef.current && !isAndroidNative && !hasIosBridge) {
-        void requestPip();
+        void requestPip(false);
       }
     };
 
     const handlePageHide = () => {
       resumeIfPlaying();
       if (isPlayingRef.current && !isAndroidNative && !hasIosBridge) {
-        void requestPip();
+        void requestPip(false);
       }
     };
 

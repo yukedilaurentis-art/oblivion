@@ -4,6 +4,7 @@ import { SmartThumbnail } from '../common/SmartThumbnail';
 import { formatTime, searchYouTubeOnline } from '../../utils/youtube';
 import {
   getIosNativePlayerHandler,
+  isPipSupported,
   sendIosNativePlayerCommand,
 } from '../../utils/native';
 import { AddToPlaylistModal } from '../modals/AddToPlaylistModal';
@@ -77,6 +78,8 @@ export const FullPlayerModal: React.FC = () => {
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [isBatterySaverOpen, setIsBatterySaverOpen] = useState(false);
   const [downloadToast, setDownloadToast] = useState(false);
+  const [pipSupported, setPipSupported] = useState<boolean>(() => isPipSupported());
+  const [pipNotice, setPipNotice] = useState<string | null>(null);
   const [showRelatedVideos, setShowRelatedVideos] = useState(false);
   const [relatedVideos, setRelatedVideos] = useState<Track[]>([]);
   const [isLoadingRelated, setIsLoadingRelated] = useState(false);
@@ -113,14 +116,33 @@ export const FullPlayerModal: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (hasIosBridge) return;
-    const onReady = () => {
+    const syncNativeCapabilities = () => {
       if (getIosNativePlayerHandler()) setHasIosBridge(true);
+      setPipSupported(isPipSupported());
     };
-    onReady();
-    window.addEventListener('oblivion-native-ready', onReady);
-    return () => window.removeEventListener('oblivion-native-ready', onReady);
-  }, [hasIosBridge]);
+    syncNativeCapabilities();
+    window.addEventListener('oblivion-native-ready', syncNativeCapabilities);
+
+    let timer: number | null = null;
+    const onPipStatus = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail || typeof detail !== 'object') return;
+      if (detail.ok === false) {
+        if (detail.reason === 'unsupported') {
+          setPipSupported(false);
+        }
+        setPipNotice('Picture-in-Picture indisponível neste dispositivo ou modo.');
+        if (timer) window.clearTimeout(timer);
+        timer = window.setTimeout(() => setPipNotice(null), 3200);
+      }
+    };
+    window.addEventListener('oblivion-pip-status', onPipStatus);
+    return () => {
+      window.removeEventListener('oblivion-native-ready', syncNativeCapabilities);
+      window.removeEventListener('oblivion-pip-status', onPipStatus);
+      if (timer) window.clearTimeout(timer);
+    };
+  }, []);
 
   const anyOverlayOpen =
     showMoreMenu ||
@@ -878,6 +900,13 @@ export const FullPlayerModal: React.FC = () => {
           </div>
         )}
 
+        {pipNotice && (
+          <div className="mb-2 px-4 py-2 bg-zinc-900/90 border border-white/15 rounded-2xl flex items-center gap-2 text-xs font-semibold text-zinc-200 animate-fade-in shrink-0">
+            <PictureInPicture2 className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+            <span>{pipNotice}</span>
+          </div>
+        )}
+
         {/* Unified Controls Card + 4 Secondary Pills */}
         <section className="w-full max-w-3xl mx-auto shrink-0 space-y-3">
           <div
@@ -1115,17 +1144,19 @@ export const FullPlayerModal: React.FC = () => {
               </span>
               <span className="text-xs font-mono text-zinc-400">{queue.length}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                window.dispatchEvent(new CustomEvent('oblivion-request-pip'));
-                setShowMoreMenu(false);
-              }}
-              className="liquid-glass-btn w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
-            >
-              <PictureInPicture2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-              Picture-in-Picture (Janela flutuante)
-            </button>
+            {pipSupported && (
+              <button
+                type="button"
+                onClick={() => {
+                  window.dispatchEvent(new CustomEvent('oblivion-request-pip'));
+                  setShowMoreMenu(false);
+                }}
+                className="liquid-glass-btn w-full flex items-center gap-2.5 px-4 py-3 rounded-2xl text-sm active:scale-[0.98] transition-transform"
+              >
+                <PictureInPicture2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+                Picture-in-Picture (Janela flutuante)
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

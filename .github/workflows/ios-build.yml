@@ -338,7 +338,7 @@ jobs:
           app_del = pathlib.Path("ios/App/App/AppDelegate.swift")
           if app_del.exists():
               text = app_del.read_text(encoding="utf-8")
-              for imp in ["import AVFoundation", "import WebKit", "import MediaPlayer", "import Capacitor"]:
+              for imp in ["import AVKit", "import AVFoundation", "import CoreMedia", "import CoreVideo", "import WebKit", "import MediaPlayer", "import Capacitor"]:
                   if imp not in text:
                       if "import UIKit" in text:
                           text = text.replace("import UIKit", f"import UIKit\n{imp}", 1)
@@ -402,12 +402,24 @@ jobs:
 
               native_player_swift = r'''
           // BEGIN_OBLIVION_NATIVE_PLAYER
-          final class OblivionNativePlayer: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+          private final class OblivionPipDisplayView: UIView {
+              override class var layerClass: AnyClass {
+                  AVSampleBufferDisplayLayer.self
+              }
+              var sampleBufferLayer: AVSampleBufferDisplayLayer {
+                  return layer as! AVSampleBufferDisplayLayer
+              }
+          }
+
+          final class OblivionNativePlayer: NSObject, WKScriptMessageHandler, WKNavigationDelegate, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
               static let shared = OblivionNativePlayer()
 
               private weak var hostViewController: CAPBridgeViewController?
               private weak var bridgeWebView: WKWebView?
               private var playerWebView: WKWebView?
+              private var pipDisplayView: OblivionPipDisplayView?
+              private var pipController: AVPictureInPictureController?
+              private var pipRenderTimer: Timer?
               private var isAttached = false
               private var isHtmlReady = false
               private var pendingScripts: [String] = []
@@ -418,6 +430,7 @@ jobs:
               private var dragAnimator: UIViewPropertyAnimator?
               private var lastLoadTimestamp: TimeInterval = 0
               private var lastResignTimestamp: TimeInterval = 0
+              private var lastRemoteActionTimestamp: TimeInterval = 0
               private var remoteCommandsConfigured = false
               private var nowPlayingTitle: String = "Oblivion"
               private var nowPlayingArtist: String = ""
@@ -428,6 +441,7 @@ jobs:
               private var nowPlayingArtworkUrl: String = ""
               private var cachedArtworkUrl: String = ""
               private var cachedArtwork: MPMediaItemArtwork?
+              private var cachedArtworkImage: UIImage?
               private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
               func attach(to viewController: UIViewController?) {
@@ -472,6 +486,7 @@ jobs:
                   capVC.view.insertSubview(pwv, at: 0)
                   playerWebView = pwv
 
+                  configureAudioPictureInPicture(in: capVC)
                   configureRemoteCommandsIfNeeded()
                   NotificationCenter.default.addObserver(
                       self,
@@ -777,6 +792,7 @@ jobs:
 
                   center.playCommand.isEnabled = true
                   center.playCommand.addTarget { _ in
+                      self.lastRemoteActionTimestamp = Date().timeIntervalSince1970
                       self.shouldBePlaying = true
                       self.activateAudioSession()
                       self.runPlayerJS("window.__oblivionPlay();")
@@ -787,6 +803,7 @@ jobs:
 
                   center.pauseCommand.isEnabled = true
                   center.pauseCommand.addTarget { _ in
+                      self.lastRemoteActionTimestamp = Date().timeIntervalSince1970
                       self.shouldBePlaying = false
                       self.runPlayerJS("window.__oblivionPause();")
                       self.emitToBridge(["type": "remote", "action": "pause"])
@@ -796,6 +813,7 @@ jobs:
 
                   center.togglePlayPauseCommand.isEnabled = true
                   center.togglePlayPauseCommand.addTarget { _ in
+                      self.lastRemoteActionTimestamp = Date().timeIntervalSince1970
                       if self.shouldBePlaying {
                           self.shouldBePlaying = false
                           self.runPlayerJS("window.__oblivionPause();")
@@ -873,24 +891,357 @@ jobs:
                       info[MPMediaItemPropertyArtwork] = art
                   }
                   MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                  pipController?.canStartPictureInPictureAutomaticallyFromInline = shouldBePlaying
+                  pipController?.invalidatePlaybackState()
 
                   if !nowPlayingArtworkUrl.isEmpty && nowPlayingArtworkUrl != cachedArtworkUrl,
                      let url = URL(string: nowPlayingArtworkUrl) {
                       let requestedUrl = nowPlayingArtworkUrl
                       cachedArtworkUrl = requestedUrl
+                      cachedArtworkImage = nil
                       URLSession.shared.dataTask(with: url) { data, _, _ in
                           guard let data = data, let img = UIImage(data: data) else { return }
                           let artwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
                           DispatchQueue.main.async {
                               if self.cachedArtworkUrl == requestedUrl {
                                   self.cachedArtwork = artwork
+                                  self.cachedArtworkImage = img
                                   var updated = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
                                   updated[MPMediaItemPropertyArtwork] = artwork
                                   MPNowPlayingInfoCenter.default().nowPlayingInfo = updated
+                                  self.enqueuePipFrame()
                               }
                           }
                       }.resume()
                   }
+              }
+
+              private func configureAudioPictureInPicture(in capVC: CAPBridgeViewController) {
+                  guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+                  let displayView = OblivionPipDisplayView(frame: CGRect(x: 0, y: 0, width: 160, height: 90))
+                  displayView.alpha = 0.01
+                  displayView.isUserInteractionEnabled = false
+                  displayView.backgroundColor = .black
+                  displayView.sampleBufferLayer.videoGravity = .resizeAspect
+                  capVC.view.insertSubview(displayView, at: 0)
+                  self.pipDisplayView = displayView
+
+                  enqueuePipFrame()
+
+                  let contentSource = AVPictureInPictureController.ContentSource(
+                      sampleBufferDisplayLayer: displayView.sampleBufferLayer,
+                      playbackDelegate: self
+                  )
+                  let pip = AVPictureInPictureController(contentSource: contentSource)
+                  pip.delegate = self
+                  pip.canStartPictureInPictureAutomaticallyFromInline = false
+                  pip.requiresLinearPlayback = false
+                  self.pipController = pip
+              }
+
+              private func renderPipPixelBuffer() -> CVPixelBuffer? {
+                  let width = 640
+                  let height = 360
+                  let size = CGSize(width: width, height: height)
+
+                  let renderer = UIGraphicsImageRenderer(size: size)
+                  let uiImage = renderer.image { uiCtx in
+                      let cgCtx = uiCtx.cgContext
+                      let rect = CGRect(origin: .zero, size: size)
+
+                      UIColor(red: 0.03, green: 0.03, blue: 0.05, alpha: 1.0).setFill()
+                      cgCtx.fill(rect)
+
+                      if let art = self.cachedArtworkImage, art.size.width > 0, art.size.height > 0 {
+                          let imgAspect = art.size.width / art.size.height
+                          let boxAspect = size.width / size.height
+                          var drawRect = rect
+                          if imgAspect > boxAspect {
+                              let drawW = size.height * imgAspect
+                              drawRect = CGRect(x: (size.width - drawW) / 2.0, y: 0, width: drawW, height: size.height)
+                          } else {
+                              let drawH = size.width / imgAspect
+                              drawRect = CGRect(x: 0, y: (size.height - drawH) / 2.0, width: size.width, height: drawH)
+                          }
+                          art.draw(in: drawRect)
+                          UIColor(white: 0.0, alpha: 0.42).setFill()
+                          cgCtx.fill(rect)
+                      } else if let bgGrad = CGGradient(
+                          colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                          colors: [
+                              UIColor(red: 0.09, green: 0.06, blue: 0.16, alpha: 1.0).cgColor,
+                              UIColor(red: 0.02, green: 0.02, blue: 0.03, alpha: 1.0).cgColor
+                          ] as CFArray,
+                          locations: [0.0, 1.0]
+                      ) {
+                          cgCtx.drawLinearGradient(bgGrad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
+                      }
+
+                      if let bottomGrad = CGGradient(
+                          colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                          colors: [
+                              UIColor(white: 0.0, alpha: 0.04).cgColor,
+                              UIColor(white: 0.0, alpha: 0.90).cgColor
+                          ] as CFArray,
+                          locations: [0.0, 1.0]
+                      ) {
+                          cgCtx.drawLinearGradient(
+                              bottomGrad,
+                              start: CGPoint(x: 0, y: size.height * 0.34),
+                              end: CGPoint(x: 0, y: size.height),
+                              options: []
+                          )
+                      }
+
+                      let dotColor = self.shouldBePlaying
+                          ? UIColor(red: 0.66, green: 0.33, blue: 0.97, alpha: 1.0)
+                          : UIColor(white: 0.55, alpha: 1.0)
+                      dotColor.setFill()
+                      cgCtx.fillEllipse(in: CGRect(x: 24, y: 24, width: 10, height: 10))
+
+                      let brandAttrs: [NSAttributedString.Key: Any] = [
+                          .font: UIFont.systemFont(ofSize: 16, weight: .semibold),
+                          .foregroundColor: UIColor(white: 1.0, alpha: 0.88)
+                      ]
+                      NSString(string: self.shouldBePlaying ? "Oblivion" : "Pausado")
+                          .draw(at: CGPoint(x: 42, y: 19), withAttributes: brandAttrs)
+
+                      let titleParagraph = NSMutableParagraphStyle()
+                      titleParagraph.lineBreakMode = .byTruncatingTail
+                      let titleAttrs: [NSAttributedString.Key: Any] = [
+                          .font: UIFont.systemFont(ofSize: 23, weight: .bold),
+                          .foregroundColor: UIColor.white,
+                          .paragraphStyle: titleParagraph
+                      ]
+                      let safeTitle = self.nowPlayingTitle.isEmpty ? "Oblivion" : self.nowPlayingTitle
+                      NSString(string: safeTitle)
+                          .draw(in: CGRect(x: 24, y: size.height - 84, width: size.width - 48, height: 30), withAttributes: titleAttrs)
+
+                      if !self.nowPlayingArtist.isEmpty {
+                          let artistAttrs: [NSAttributedString.Key: Any] = [
+                              .font: UIFont.systemFont(ofSize: 16, weight: .medium),
+                              .foregroundColor: UIColor(white: 1.0, alpha: 0.74),
+                              .paragraphStyle: titleParagraph
+                          ]
+                          NSString(string: self.nowPlayingArtist)
+                              .draw(in: CGRect(x: 24, y: size.height - 50, width: size.width - 48, height: 22), withAttributes: artistAttrs)
+                      }
+
+                      let barX: CGFloat = 24
+                      let barY: CGFloat = size.height - 18
+                      let barW: CGFloat = size.width - 48
+                      let progress = self.nowPlayingDuration > 0
+                          ? min(1.0, max(0.0, self.nowPlayingElapsed / self.nowPlayingDuration))
+                          : 0.0
+                      UIColor(white: 1.0, alpha: 0.24).setFill()
+                      cgCtx.fill(CGRect(x: barX, y: barY, width: barW, height: 4))
+                      UIColor(red: 0.66, green: 0.33, blue: 0.97, alpha: 1.0).setFill()
+                      cgCtx.fill(CGRect(x: barX, y: barY, width: barW * CGFloat(progress), height: 4))
+                  }
+
+                  guard let cgImg = uiImage.cgImage else { return nil }
+
+                  var pixelBuffer: CVPixelBuffer?
+                  let attrs: [String: Any] = [
+                      kCVPixelBufferCGImageCompatibilityKey as String: true,
+                      kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                      kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+                  ]
+                  let status = CVPixelBufferCreate(
+                      kCFAllocatorDefault,
+                      width,
+                      height,
+                      kCVPixelFormatType_32BGRA,
+                      attrs as CFDictionary,
+                      &pixelBuffer
+                  )
+                  guard status == kCVReturnSuccess, let pb = pixelBuffer else { return nil }
+
+                  CVPixelBufferLockBaseAddress(pb, [])
+                  defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+
+                  guard let baseAddress = CVPixelBufferGetBaseAddress(pb) else { return nil }
+                  let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+                  let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+                  guard let outCtx = CGContext(
+                      data: baseAddress,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: bitmapInfo
+                  ) else {
+                      return nil
+                  }
+                  outCtx.draw(cgImg, in: CGRect(x: 0, y: 0, width: width, height: height))
+                  return pb
+              }
+
+              private func enqueuePipFrame() {
+                  DispatchQueue.main.async {
+                      guard let layer = self.pipDisplayView?.sampleBufferLayer else { return }
+                      if layer.status == .failed {
+                          layer.flush()
+                      }
+                      guard layer.isReadyForMoreMediaData,
+                            let pixelBuffer = self.renderPipPixelBuffer() else { return }
+
+                      var formatDescription: CMVideoFormatDescription?
+                      let fmtStatus = CMVideoFormatDescriptionCreateForImageBuffer(
+                          allocator: kCFAllocatorDefault,
+                          imageBuffer: pixelBuffer,
+                          formatDescriptionOut: &formatDescription
+                      )
+                      guard fmtStatus == noErr, let formatDesc = formatDescription else { return }
+
+                      let pts = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1000)
+                      var timing = CMSampleTimingInfo(
+                          duration: CMTime(value: 1, timescale: 2),
+                          presentationTimeStamp: pts,
+                          decodeTimeStamp: .invalid
+                      )
+                      var sampleBuffer: CMSampleBuffer?
+                      let sbStatus = CMSampleBufferCreateReadyWithImageBuffer(
+                          allocator: kCFAllocatorDefault,
+                          imageBuffer: pixelBuffer,
+                          formatDescription: formatDesc,
+                          sampleTiming: &timing,
+                          sampleBufferOut: &sampleBuffer
+                      )
+                      guard sbStatus == noErr, let sb = sampleBuffer else { return }
+
+                      if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+                         CFArrayGetCount(attachments) > 0 {
+                          let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+                          CFDictionarySetValue(
+                              dict,
+                              Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                              Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                          )
+                      }
+
+                      layer.enqueue(sb)
+                  }
+              }
+
+              private func startAudioPip() {
+                  DispatchQueue.main.async {
+                      self.activateAudioSession()
+                      if self.shouldBePlaying {
+                          self.runPlayerJS("window.__oblivionPlay();")
+                      }
+                      self.updateNowPlayingInfo()
+                      self.enqueuePipFrame()
+
+                      guard let pip = self.pipController else {
+                          self.emitToBridge(["type": "pipError", "reason": "unsupported"])
+                          return
+                      }
+                      if pip.isPictureInPictureActive {
+                          pip.stopPictureInPicture()
+                          return
+                      }
+                      if pip.isPictureInPicturePossible {
+                          pip.startPictureInPicture()
+                      } else {
+                          DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                              self.enqueuePipFrame()
+                              if pip.isPictureInPicturePossible && !pip.isPictureInPictureActive {
+                                  pip.startPictureInPicture()
+                              } else if !pip.isPictureInPictureActive {
+                                  self.emitToBridge(["type": "pipError", "reason": "not_possible"])
+                              }
+                          }
+                      }
+                  }
+              }
+
+              func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+                  activateAudioSession()
+                  enqueuePipFrame()
+                  if shouldBePlaying {
+                      runPlayerJS("window.__oblivionPlay();")
+                  }
+              }
+
+              func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+                  emitToBridge(["type": "pip", "active": true])
+                  pipRenderTimer?.invalidate()
+                  pipRenderTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                      self?.enqueuePipFrame()
+                  }
+              }
+
+              func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+                  pipRenderTimer?.invalidate()
+                  pipRenderTimer = nil
+                  emitToBridge(["type": "pip", "active": false])
+                  if shouldBePlaying {
+                      ensureBackgroundPlayback()
+                  }
+              }
+
+              func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+                  pipRenderTimer?.invalidate()
+                  pipRenderTimer = nil
+                  emitToBridge(["type": "pipError", "reason": error.localizedDescription])
+              }
+
+              func pictureInPictureController(
+                  _ pictureInPictureController: AVPictureInPictureController,
+                  restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+              ) {
+                  emitToBridge(["type": "pip", "active": false, "restored": true])
+                  if shouldBePlaying {
+                      ensureBackgroundPlayback()
+                  }
+                  completionHandler(true)
+              }
+
+              func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+                  lastRemoteActionTimestamp = Date().timeIntervalSince1970
+                  shouldBePlaying = playing
+                  if playing {
+                      activateAudioSession()
+                      runPlayerJS("window.__oblivionPlay();")
+                      emitToBridge(["type": "remote", "action": "play"])
+                  } else {
+                      runPlayerJS("window.__oblivionPause();")
+                      emitToBridge(["type": "remote", "action": "pause"])
+                  }
+                  updateNowPlayingInfo()
+                  enqueuePipFrame()
+              }
+
+              func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+                  return CMTimeRange(start: .zero, duration: .positiveInfinity)
+              }
+
+              func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+                  return !shouldBePlaying
+              }
+
+              func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
+                  enqueuePipFrame()
+              }
+
+              func pictureInPictureController(
+                  _ pictureInPictureController: AVPictureInPictureController,
+                  skipByInterval skipInterval: CMTime,
+                  completion completionHandler: @escaping () -> Void
+              ) {
+                  let delta = CMTimeGetSeconds(skipInterval)
+                  if delta.isFinite {
+                      let maxDur = nowPlayingDuration > 0 ? nowPlayingDuration : Double.greatestFiniteMagnitude
+                      let sec = min(maxDur, max(0, nowPlayingElapsed + delta))
+                      nowPlayingElapsed = sec
+                      runPlayerJS("window.__oblivionSeek(\(sec));")
+                      emitToBridge(["type": "remote", "action": "seek", "seconds": sec])
+                      updateNowPlayingInfo()
+                      enqueuePipFrame()
+                  }
+                  completionHandler()
               }
 
               private func updateVideoPresentation(active: Bool, rectDict: [String: Any]?) {
@@ -1086,11 +1437,7 @@ jobs:
                               updateVideoPresentation(active: active, rectDict: active ? dict : nil)
                           }
                       case "enterPip":
-                          activateAudioSession()
-                          if shouldBePlaying {
-                              runPlayerJS("window.__oblivionPlay();")
-                          }
-                          updateNowPlayingInfo()
+                          startAudioPip()
                       case "setDragTransform":
                           let dy = (dict["dy"] as? Double) ?? Double((dict["dy"] as? Int) ?? 0)
                           let scale = (dict["scale"] as? Double) ?? Double((dict["scale"] as? Int) ?? 1)
@@ -1111,19 +1458,27 @@ jobs:
                       } else if type == "state" {
                           let state = (bodyDict["state"] as? Int) ?? -1
                           bodyDict["inForeground"] = inForeground
+                          let now = Date().timeIntervalSince1970
+                          let sinceRemote = now - lastRemoteActionTimestamp
                           if state == 1 {
                               shouldBePlaying = true
                               updateNowPlayingInfo()
+                              enqueuePipFrame()
+                              if sinceRemote < 0.9 {
+                                  return
+                              }
                           } else if state == 2 {
-                              let now = Date().timeIntervalSince1970
                               let sinceLoad = now - lastLoadTimestamp
                               let sinceResign = now - lastResignTimestamp
                               if (!inForeground || sinceResign < 2.2) && shouldBePlaying {
                                   ensureBackgroundPlayback()
                                   return
+                              } else if sinceRemote < 0.9 {
+                                  return
                               } else if inForeground && sinceLoad > 1.5 {
                                   shouldBePlaying = false
                                   updateNowPlayingInfo()
+                                  enqueuePipFrame()
                               }
                           }
                       }
