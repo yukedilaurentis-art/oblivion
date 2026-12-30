@@ -56,7 +56,7 @@ export const EditProfileView: React.FC<EditProfileViewProps> = ({ onCancel, onSa
   });
 
   const isLight = themeSettings.mode === 'light';
-  const pageBg = isLight ? 'bg-slate-50 text-slate-900' : 'bg-[var(--bg-primary)] text-white';
+  const pageBg = isLight ? 'bg-transparent text-slate-900' : 'bg-transparent text-white';
   const cardBg = isLight ? 'bg-white border-black/10' : 'bg-zinc-950/90 border-white/10';
   const inputBg = isLight
     ? 'bg-zinc-100 border-black/10 text-slate-900'
@@ -193,7 +193,7 @@ export const EditProfileView: React.FC<EditProfileViewProps> = ({ onCancel, onSa
   };
 
   return (
-    <div className={`min-h-screen pb-40 select-none ${pageBg}`}>
+    <div className={`min-h-screen pb-40 select-none settings-subpage-enter ${pageBg}`}>
       <form onSubmit={handleSave} className="w-full pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 pt-[calc(env(safe-area-inset-top,0px)+1.25rem)] space-y-5">
         {/* Header Bar */}
         <div className="flex items-center justify-between gap-3 py-1">
@@ -229,7 +229,7 @@ export const EditProfileView: React.FC<EditProfileViewProps> = ({ onCancel, onSa
         {/* Banner Preview & Drag Positioning */}
         <div className={`p-4 rounded-3xl border space-y-3 ${cardBg}`}>
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold">Banner</span>
+            <span className="text-xs font-bold">Banner (Capa do perfil e ajustes)</span>
             <div className="flex items-center gap-2">
               <button
                 type="button"

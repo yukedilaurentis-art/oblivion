@@ -29,11 +29,54 @@ function loadYouTubeIframeApi(): Promise<any> {
   if (ytApiPromise) return ytApiPromise;
 
   ytApiPromise = new Promise((resolve, reject) => {
-    const existing = window.onYouTubeIframeAPIReady;
-    window.onYouTubeIframeAPIReady = () => {
-      if (typeof existing === 'function') existing();
-      resolve(window.YT);
+    let settled = false;
+    let poll = 0;
+    let timeoutId = 0;
+
+    const cleanupTimers = () => {
+      if (poll) {
+        window.clearInterval(poll);
+        poll = 0;
+      }
+      if (timeoutId) {
+        window.clearTimeout(timeoutId);
+        timeoutId = 0;
+      }
     };
+
+    const resolveOnce = (yt: any) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      resolve(yt);
+    };
+
+    const rejectOnce = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      ytApiPromise = null;
+      reject(err);
+    };
+
+    const existing = window.onYouTubeIframeAPIReady;
+    const prevHandler =
+      existing && !(existing as any).__oblivionWrapped ? existing : undefined;
+
+    const handler = () => {
+      if (typeof prevHandler === 'function') {
+        try {
+          prevHandler();
+        } catch {
+          // ignore external handler errors
+        }
+      }
+      if (window.YT && typeof window.YT.Player === 'function') {
+        resolveOnce(window.YT);
+      }
+    };
+    (handler as any).__oblivionWrapped = true;
+    window.onYouTubeIframeAPIReady = handler;
 
     const existingScript = document.querySelector('script[src*="youtube.com/iframe_api"]');
     if (!existingScript) {
@@ -41,24 +84,27 @@ function loadYouTubeIframeApi(): Promise<any> {
       script.src = 'https://www.youtube.com/iframe_api';
       script.async = true;
       script.onerror = () => {
-        ytApiPromise = null;
-        reject(new Error('Failed to load YouTube IFrame API'));
+        try {
+          script.remove();
+        } catch {
+          // ignore
+        }
+        rejectOnce(new Error('Failed to load YouTube IFrame API'));
       };
       document.head.appendChild(script);
     }
 
-    const poll = window.setInterval(() => {
+    poll = window.setInterval(() => {
       if (window.YT && typeof window.YT.Player === 'function') {
-        window.clearInterval(poll);
-        resolve(window.YT);
+        resolveOnce(window.YT);
       }
     }, 100);
 
-    window.setTimeout(() => {
-      window.clearInterval(poll);
-      if (!(window.YT && typeof window.YT.Player === 'function')) {
-        ytApiPromise = null;
-        reject(new Error('YouTube IFrame API timeout'));
+    timeoutId = window.setTimeout(() => {
+      if (window.YT && typeof window.YT.Player === 'function') {
+        resolveOnce(window.YT);
+      } else {
+        rejectOnce(new Error('YouTube IFrame API timeout'));
       }
     }, 12000);
   });
@@ -206,86 +252,90 @@ export const HiddenYouTubeEngine: React.FC = () => {
   const drawPipBridgeFrame = useCallback(() => {
     const canvas = pipCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    const w = canvas.width;
-    const h = canvas.height;
-    const trk = currentTrackRef.current;
-    const t = Math.max(0, currentTimeRef.current || 0);
-    const d = Math.max(0, durationRef.current || 0);
-    const playing = isPlayingRef.current;
+      const w = canvas.width;
+      const h = canvas.height;
+      const trk = currentTrackRef.current;
+      const t = Math.max(0, currentTimeRef.current || 0);
+      const d = Math.max(0, durationRef.current || 0);
+      const playing = isPlayingRef.current;
 
-    ctx.fillStyle = '#07070b';
-    ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#07070b';
+      ctx.fillRect(0, 0, w, h);
 
-    // Draw thumbnail if loaded without CORS taint
-    const img = pipImageRef.current;
-    if (img && img.complete && img.naturalWidth > 0) {
-      const imgAspect = img.naturalWidth / img.naturalHeight;
-      const boxAspect = w / h;
-      let drawW = w;
-      let drawH = h;
-      let drawX = 0;
-      let drawY = 0;
-      if (imgAspect > boxAspect) {
-        drawW = h * imgAspect;
-        drawX = (w - drawW) / 2;
+      // Draw thumbnail if loaded without CORS taint
+      const img = pipImageRef.current;
+      if (img && img.complete && img.naturalWidth > 0) {
+        const imgAspect = img.naturalWidth / img.naturalHeight;
+        const boxAspect = w / h;
+        let drawW = w;
+        let drawH = h;
+        let drawX = 0;
+        let drawY = 0;
+        if (imgAspect > boxAspect) {
+          drawW = h * imgAspect;
+          drawX = (w - drawW) / 2;
+        } else {
+          drawH = w / imgAspect;
+          drawY = (h - drawH) / 2;
+        }
+        ctx.drawImage(img, drawX, drawY, drawW, drawH);
+        const grad = ctx.createLinearGradient(0, h * 0.42, 0, h);
+        grad.addColorStop(0, 'rgba(0,0,0,0.08)');
+        grad.addColorStop(1, 'rgba(0,0,0,0.88)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
       } else {
-        drawH = w / imgAspect;
-        drawY = (h - drawH) / 2;
+        const grad = ctx.createLinearGradient(0, 0, w, h);
+        grad.addColorStop(0, '#141024');
+        grad.addColorStop(1, '#050508');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
       }
-      ctx.drawImage(img, drawX, drawY, drawW, drawH);
-      const grad = ctx.createLinearGradient(0, h * 0.42, 0, h);
-      grad.addColorStop(0, 'rgba(0,0,0,0.08)');
-      grad.addColorStop(1, 'rgba(0,0,0,0.88)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-    } else {
-      const grad = ctx.createLinearGradient(0, 0, w, h);
-      grad.addColorStop(0, '#141024');
-      grad.addColorStop(1, '#050508');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-    }
 
-    // Subtle live pulse dot so frame stays active
-    ctx.fillStyle = playing ? '#a855f7' : '#71717a';
-    const pulse = playing ? 4 + Math.sin(Date.now() / 350) * 1.5 : 4;
-    ctx.beginPath();
-    ctx.arc(28, 28, pulse, 0, Math.PI * 2);
-    ctx.fill();
+      // Subtle live pulse dot so frame stays active
+      ctx.fillStyle = playing ? '#a855f7' : '#71717a';
+      const pulse = playing ? 4 + Math.sin(Date.now() / 350) * 1.5 : 4;
+      ctx.beginPath();
+      ctx.arc(28, 28, pulse, 0, Math.PI * 2);
+      ctx.fill();
 
-    ctx.fillStyle = 'rgba(255,255,255,0.86)';
-    ctx.font = '600 16px system-ui, -apple-system, sans-serif';
-    ctx.fillText(playing ? 'Oblivion' : 'Pausado', 44, 34);
+      ctx.fillStyle = 'rgba(255,255,255,0.86)';
+      ctx.font = '600 16px system-ui, -apple-system, sans-serif';
+      ctx.fillText(playing ? 'Oblivion' : 'Pausado', 44, 34);
 
-    if (trk) {
-      const title = trk.title || 'Oblivion';
-      const artist = trk.artist || '';
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '700 22px system-ui, -apple-system, sans-serif';
-      const maxChars = 36;
-      const clippedTitle = title.length > maxChars ? `${title.slice(0, maxChars - 1)}…` : title;
-      ctx.fillText(clippedTitle, 24, h - 54);
+      if (trk) {
+        const title = trk.title || 'Oblivion';
+        const artist = trk.artist || '';
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '700 22px system-ui, -apple-system, sans-serif';
+        const maxChars = 36;
+        const clippedTitle = title.length > maxChars ? `${title.slice(0, maxChars - 1)}…` : title;
+        ctx.fillText(clippedTitle, 24, h - 54);
 
-      if (artist) {
-        ctx.fillStyle = 'rgba(255,255,255,0.72)';
-        ctx.font = '500 16px system-ui, -apple-system, sans-serif';
-        const clippedArtist = artist.length > 42 ? `${artist.slice(0, 41)}…` : artist;
-        ctx.fillText(clippedArtist, 24, h - 30);
+        if (artist) {
+          ctx.fillStyle = 'rgba(255,255,255,0.72)';
+          ctx.font = '500 16px system-ui, -apple-system, sans-serif';
+          const clippedArtist = artist.length > 42 ? `${artist.slice(0, 41)}…` : artist;
+          ctx.fillText(clippedArtist, 24, h - 30);
+        }
       }
-    }
 
-    // Progress bar
-    const barX = 24;
-    const barY = h - 14;
-    const barW = w - 48;
-    const progress = d > 0 ? Math.min(1, Math.max(0, t / d)) : 0;
-    ctx.fillStyle = 'rgba(255,255,255,0.22)';
-    ctx.fillRect(barX, barY, barW, 4);
-    ctx.fillStyle = '#a855f7';
-    ctx.fillRect(barX, barY, barW * progress, 4);
+      // Progress bar
+      const barX = 24;
+      const barY = h - 14;
+      const barW = w - 48;
+      const progress = d > 0 ? Math.min(1, Math.max(0, t / d)) : 0;
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.fillRect(barX, barY, barW, 4);
+      ctx.fillStyle = '#a855f7';
+      ctx.fillRect(barX, barY, barW * progress, 4);
+    } catch {
+      // ignore canvas errors (e.g. tainted image or unavailable context)
+    }
   }, []);
 
   const ensurePipBridgeStream = useCallback(() => {
@@ -937,6 +987,8 @@ export const HiddenYouTubeEngine: React.FC = () => {
     if (ytReadyRef.current && playerRef.current) return;
 
     let cancelled = false;
+    let localPlayer: any = null;
+    let rafId = 0;
     const hostEl = ytMountRef.current;
     if (!hostEl) return;
 
@@ -946,158 +998,181 @@ export const HiddenYouTubeEngine: React.FC = () => {
     hostEl.innerHTML = '';
     hostEl.appendChild(targetDiv);
 
-    loadYouTubeIframeApi()
-      .then((YT) => {
-        if (cancelled) return;
-        const player = new YT.Player(targetDiv, {
-          width: '100%',
-          height: '100%',
-          host: isIosNative ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com',
-          playerVars: {
-            autoplay: 1,
-            controls: 1,
-            disablekb: 0,
-            fs: 1,
-            modestbranding: 1,
-            rel: 0,
-            iv_load_policy: 3,
-            playsinline: 1,
-            enablejsapi: 1,
-            ...(typeof window !== 'undefined' && /^https?:\/\//.test(window.location.origin)
-              ? { origin: window.location.origin }
-              : {}),
-          },
-          events: {
-            onReady: (event: any) => {
-              if (cancelled) return;
-              const target = event.target;
-              ytReadyRef.current = true;
-              ytPlayerObjRef.current = target;
-              playerRef.current = target;
-              callbacksRef.current.setYtPlayerInstance(target);
+    // Defer one frame so React 18 StrictMode's immediate unmount/remount never spawns & tears down a cross-origin YouTube iframe mid-boot
+    rafId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      loadYouTubeIframeApi()
+        .then((YT) => {
+          if (cancelled || !targetDiv.isConnected || typeof YT?.Player !== 'function') return;
+          let player: any;
+          try {
+            player = new YT.Player(targetDiv, {
+              width: '100%',
+              height: '100%',
+              host: isIosNative ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com',
+              playerVars: {
+                autoplay: 1,
+                controls: 1,
+                disablekb: 0,
+                fs: 1,
+                modestbranding: 1,
+                rel: 0,
+                iv_load_policy: 3,
+                playsinline: 1,
+                enablejsapi: 1,
+                ...(typeof window !== 'undefined' && /^https?:\/\//.test(window.location.origin)
+                  ? { origin: window.location.origin }
+                  : {}),
+              },
+              events: {
+                onReady: (event: any) => {
+                  if (cancelled) return;
+                  const target = event.target;
+                  ytReadyRef.current = true;
+                  ytPlayerObjRef.current = target;
+                  playerRef.current = target;
+                  callbacksRef.current.setYtPlayerInstance(target);
 
-              try {
-                const iframe = target.getIframe?.();
-                if (iframe) {
-                  iframe.allowFullscreen = true;
-                  iframe.setAttribute('allowfullscreen', '');
-                  iframe.setAttribute(
-                    'allow',
-                    'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share'
-                  );
-                  iframe.setAttribute('playsinline', '1');
-                  iframe.setAttribute('webkit-playsinline', '1');
-                  iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-                }
-              } catch {
-                // ignore
-              }
-
-              callbacksRef.current.applyDesiredVolume(target);
-              try {
-                target.setPlaybackRate?.(playbackRateRef.current || 1);
-              } catch {
-                // ignore
-              }
-
-              // If user already tapped a track while API was booting, load & play IMMEDIATELY!
-              const pending = pendingTrackToLoadRef.current;
-              const desiredId = pending?.videoId || (isPlayingRef.current ? currentTrackIdRef.current : null);
-              pendingTrackToLoadRef.current = null;
-              if (desiredId) {
-                lastLoadedTrackIdRef.current = desiredId;
-                lastTrackLoadAtRef.current = Date.now();
-                try {
-                  callbacksRef.current.applyDesiredVolume(target);
-                  target.loadVideoById?.({ videoId: desiredId, startSeconds: 0 });
-                  target.playVideo?.();
-                  callbacksRef.current.scheduleAutoplayKick(target);
-                } catch {
-                  // ignore
-                }
-              }
-            },
-            onStateChange: (event: any) => {
-              if (cancelled) return;
-              const st = event.data;
-              if (st === 1) {
-                // PLAYING
-                consecutiveErrorsRef.current = 0;
-                callbacksRef.current.clearKickTimers();
-                if (!isPlayingRef.current && Date.now() - lastTrackLoadAtRef.current > 800) {
-                  callbacksRef.current.togglePlayPause();
-                }
-              } else if (st === 3) {
-                // BUFFERING — active loading toward playback
-                consecutiveErrorsRef.current = 0;
-              } else if (st === 2) {
-                // PAUSED — never honor automatic pauses caused by backgrounding/minimizing/PiP
-                const recentlyBackgrounded = Date.now() - lastBackgroundTransitionAtRef.current < 2500;
-                const justLoaded = Date.now() - lastTrackLoadAtRef.current < 2200;
-                const isHidden = typeof document !== 'undefined' && document.visibilityState !== 'visible';
-                if ((isHidden || recentlyBackgrounded || justLoaded) && isPlayingRef.current) {
                   try {
-                    callbacksRef.current.applyDesiredVolume(event.target);
-                    event.target.playVideo?.();
+                    const iframe = target.getIframe?.();
+                    if (iframe) {
+                      iframe.allowFullscreen = true;
+                      iframe.setAttribute('allowfullscreen', '');
+                      iframe.setAttribute(
+                        'allow',
+                        'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share'
+                      );
+                      iframe.setAttribute('playsinline', '1');
+                      iframe.setAttribute('webkit-playsinline', '1');
+                      iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+                    }
                   } catch {
                     // ignore
                   }
-                  return;
-                }
-                if (isPlayingRef.current && document.visibilityState === 'visible') {
-                  callbacksRef.current.togglePlayPause();
-                }
-              } else if (st === 0) {
-                // ENDED
-                consecutiveErrorsRef.current = 0;
-                callbacksRef.current.clearKickTimers();
-                callbacksRef.current.handlePlaybackEnded();
-              } else if ((st === 5 || st === -1) && isPlayingRef.current && currentTrackIdRef.current) {
-                // CUED or UNSTARTED — kick directly into playing with sound!
-                try {
-                  callbacksRef.current.applyDesiredVolume(event.target);
-                  event.target.playVideo?.();
-                } catch {
-                  // ignore
-                }
-              }
-            },
-            onError: (err: any) => {
-              if (cancelled) return;
-              callbacksRef.current.clearKickTimers();
-              const activeId = currentTrackIdRef.current;
-              if (isAndroidNative && activeId && androidAudioFallbackRef.current !== activeId) {
-                console.warn(`Android iframe error (${err?.data}); switching seamlessly to native audio stream:`, activeId);
-                androidAudioFallbackRef.current = activeId;
-                setAndroidAudioFallbackForId(activeId);
-                try {
-                  playerRef.current?.stopVideo?.();
-                } catch {
-                  // ignore
-                }
-                void loadNativeAudioForTrack(activeId);
-                return;
-              }
-              callbacksRef.current.handleFatalTrackError(`youtube-iframe:${err?.data}`, err);
-            },
-          },
+
+                  callbacksRef.current.applyDesiredVolume(target);
+                  try {
+                    target.setPlaybackRate?.(playbackRateRef.current || 1);
+                  } catch {
+                    // ignore
+                  }
+
+                  // If user already tapped a track while API was booting, load & play IMMEDIATELY!
+                  const pending = pendingTrackToLoadRef.current;
+                  const desiredId = pending?.videoId || (isPlayingRef.current ? currentTrackIdRef.current : null);
+                  pendingTrackToLoadRef.current = null;
+                  if (desiredId) {
+                    lastLoadedTrackIdRef.current = desiredId;
+                    lastTrackLoadAtRef.current = Date.now();
+                    try {
+                      callbacksRef.current.applyDesiredVolume(target);
+                      target.loadVideoById?.({ videoId: desiredId, startSeconds: 0 });
+                      target.playVideo?.();
+                      callbacksRef.current.scheduleAutoplayKick(target);
+                    } catch {
+                      // ignore
+                    }
+                  }
+                },
+                onStateChange: (event: any) => {
+                  if (cancelled) return;
+                  const st = event.data;
+                  if (st === 1) {
+                    // PLAYING
+                    consecutiveErrorsRef.current = 0;
+                    callbacksRef.current.clearKickTimers();
+                    if (!isPlayingRef.current && Date.now() - lastTrackLoadAtRef.current > 800) {
+                      callbacksRef.current.togglePlayPause();
+                    }
+                  } else if (st === 3) {
+                    // BUFFERING — active loading toward playback
+                    consecutiveErrorsRef.current = 0;
+                  } else if (st === 2) {
+                    // PAUSED — never honor automatic pauses caused by backgrounding/minimizing/PiP
+                    const recentlyBackgrounded = Date.now() - lastBackgroundTransitionAtRef.current < 2500;
+                    const justLoaded = Date.now() - lastTrackLoadAtRef.current < 2200;
+                    const isHidden = typeof document !== 'undefined' && document.visibilityState !== 'visible';
+                    if ((isHidden || recentlyBackgrounded || justLoaded) && isPlayingRef.current) {
+                      try {
+                        callbacksRef.current.applyDesiredVolume(event.target);
+                        event.target.playVideo?.();
+                      } catch {
+                        // ignore
+                      }
+                      return;
+                    }
+                    if (isPlayingRef.current && document.visibilityState === 'visible') {
+                      callbacksRef.current.togglePlayPause();
+                    }
+                  } else if (st === 0) {
+                    // ENDED
+                    consecutiveErrorsRef.current = 0;
+                    callbacksRef.current.clearKickTimers();
+                    callbacksRef.current.handlePlaybackEnded();
+                  } else if ((st === 5 || st === -1) && isPlayingRef.current && currentTrackIdRef.current) {
+                    // CUED or UNSTARTED — kick directly into playing with sound!
+                    try {
+                      callbacksRef.current.applyDesiredVolume(event.target);
+                      event.target.playVideo?.();
+                    } catch {
+                      // ignore
+                    }
+                  }
+                },
+                onError: (err: any) => {
+                  if (cancelled) return;
+                  callbacksRef.current.clearKickTimers();
+                  const activeId = currentTrackIdRef.current;
+                  if (isAndroidNative && activeId && androidAudioFallbackRef.current !== activeId) {
+                    console.warn(`Android iframe error (${err?.data}); switching seamlessly to native audio stream:`, activeId);
+                    androidAudioFallbackRef.current = activeId;
+                    setAndroidAudioFallbackForId(activeId);
+                    try {
+                      playerRef.current?.stopVideo?.();
+                    } catch {
+                      // ignore
+                    }
+                    void loadNativeAudioForTrack(activeId);
+                    return;
+                  }
+                  callbacksRef.current.handleFatalTrackError(`youtube-iframe:${err?.data}`, err);
+                },
+              },
+            });
+          } catch (err) {
+            console.warn('YouTube Player construction warning:', err);
+            return;
+          }
+          localPlayer = player;
+          ytPlayerObjRef.current = player;
+          playerRef.current = player;
+        })
+        .catch((err) => {
+          console.warn('YouTube IFrame API init warning:', err);
         });
-        ytPlayerObjRef.current = player;
-        playerRef.current = player;
-      })
-      .catch((err) => {
-        console.warn('YouTube IFrame API init warning:', err);
-      });
+    });
 
     return () => {
       cancelled = true;
-      ytReadyRef.current = false;
-      ytPlayerObjRef.current = null;
+      if (rafId) window.cancelAnimationFrame(rafId);
       callbacksRef.current.clearKickTimers();
-      try {
-        playerRef.current?.destroy?.();
-      } catch {
-        // ignore
+      if (localPlayer) {
+        if (ytPlayerObjRef.current === localPlayer) {
+          ytReadyRef.current = false;
+          ytPlayerObjRef.current = null;
+        }
+        if (playerRef.current === localPlayer) {
+          playerRef.current = null;
+          callbacksRef.current.setYtPlayerInstance(null);
+        }
+        try {
+          localPlayer.destroy?.();
+        } catch {
+          // ignore
+        }
+      } else {
+        ytReadyRef.current = false;
+        ytPlayerObjRef.current = null;
       }
       if (hostEl) hostEl.innerHTML = '';
     };

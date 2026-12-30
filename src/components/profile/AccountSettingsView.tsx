@@ -28,6 +28,7 @@ interface AccountSettingsViewProps {
   onBack: () => void;
   onOpenPersonalData: () => void;
   onSignedOut: () => void;
+  initialSubView?: SubView;
 }
 
 type SubView = 'menu' | 'layout' | 'password';
@@ -36,6 +37,7 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
   onBack,
   onOpenPersonalData,
   onSignedOut,
+  initialSubView = 'menu',
 }) => {
   const {
     userProfile,
@@ -48,7 +50,7 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
     currentAccent,
   } = useAudio();
 
-  const [subView, setSubView] = useState<SubView>('menu');
+  const [subView, setSubView] = useState<SubView>(initialSubView);
   const [signingOut, setSigningOut] = useState(false);
 
   // Google linking state
@@ -64,7 +66,7 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
   const [passwordFeedback, setPasswordFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const isLight = themeSettings.mode === 'light';
-  const pageBg = isLight ? 'bg-slate-50 text-slate-900' : 'bg-[var(--bg-primary)] text-white';
+  const pageBg = isLight ? 'bg-transparent text-slate-900' : 'bg-transparent text-white';
   const titleText = isLight ? 'text-slate-900' : 'text-white';
   const mutedText = isLight ? 'text-slate-500' : 'text-zinc-400';
   const dividerClass = isLight ? 'border-slate-900/10' : 'border-white/10';
@@ -165,7 +167,7 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
   // Sub-view: Layout (reuses exact existing appearance options)
   if (subView === 'layout') {
     return (
-      <div className={`min-h-screen pb-40 select-none ${pageBg}`}>
+      <div className={`min-h-screen pb-40 select-none settings-subpage-enter ${pageBg}`}>
         <div className="w-full pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 pt-[calc(env(safe-area-inset-top,0px)+1.25rem)] space-y-5">
           <div className="flex items-center gap-3 py-1">
             <button
@@ -291,12 +293,12 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
   if (subView === 'password') {
     const title = hasPassword ? 'Trocar senha' : 'Criar senha';
     return (
-      <div className={`min-h-screen pb-40 select-none ${pageBg}`}>
+      <div className={`min-h-screen pb-40 select-none settings-subpage-enter ${pageBg}`}>
         <div className="w-full pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 pt-[calc(env(safe-area-inset-top,0px)+1.25rem)] space-y-5">
           <div className="flex items-center gap-3 py-1">
             <button
               type="button"
-              onClick={() => setSubView('menu')}
+              onClick={() => (initialSubView === 'password' ? onBack() : setSubView('menu'))}
               aria-label="Voltar"
               className="w-10 h-10 rounded-full liquid-glass-btn flex items-center justify-center active:scale-95 transition-transform"
             >
@@ -401,7 +403,7 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
 
   // Main menu: Configurações da conta
   return (
-    <div className={`min-h-screen pb-40 select-none ${pageBg}`}>
+    <div className={`min-h-screen pb-40 select-none settings-subpage-enter ${pageBg}`}>
       <div className="w-full pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 lg:px-8 pt-[calc(env(safe-area-inset-top,0px)+1.25rem)] space-y-5">
         <div className="flex items-center gap-3 py-1">
           <button
@@ -447,7 +449,10 @@ export const AccountSettingsView: React.FC<AccountSettingsViewProps> = ({
               <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${iconBoxBg}`}>
                 <UserIcon className={`w-4 h-4 ${currentAccent.textClass}`} />
               </div>
-              <span className={`text-sm font-bold truncate ${titleText}`}>Dados pessoais</span>
+              <div className="min-w-0">
+                <span className={`block text-sm font-bold truncate ${titleText}`}>Dados pessoais</span>
+                <span className={`block text-[11px] truncate ${mutedText}`}>Nome, @usuário, foto, capa e biografia</span>
+              </div>
             </div>
             <ChevronRight className={`w-4 h-4 shrink-0 ${mutedText}`} />
           </button>

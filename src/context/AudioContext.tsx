@@ -984,7 +984,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (remainingMs <= 0) {
         setIsPlaying(false);
         if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
-          ytPlayerRef.current.pauseVideo();
+          try {
+            ytPlayerRef.current.pauseVideo();
+          } catch {
+            // ignore
+          }
         }
         setSleepTimerMinutes(null);
         setSleepTimerEndsAt(null);
@@ -1156,7 +1160,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const seek = useCallback((seconds: number) => {
     setCurrentTime(seconds);
     if (ytPlayerRef.current && typeof ytPlayerRef.current.seekTo === 'function') {
-      ytPlayerRef.current.seekTo(seconds, true);
+      try {
+        ytPlayerRef.current.seekTo(seconds, true);
+      } catch {
+        // ignore if player is initializing or destroyed
+      }
     }
   }, []);
 
@@ -1319,7 +1327,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (repeatMode === 'one' && currentTrack) {
       seek(0);
       if (ytPlayerRef.current && typeof ytPlayerRef.current.playVideo === 'function') {
-        ytPlayerRef.current.playVideo();
+        try {
+          ytPlayerRef.current.playVideo();
+        } catch {
+          // ignore if player is initializing or destroyed
+        }
       }
     } else {
       nextTrack();
@@ -1330,7 +1342,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setVolumeState(vol);
     setIsMuted(vol === 0);
     if (ytPlayerRef.current && typeof ytPlayerRef.current.setVolume === 'function') {
-      ytPlayerRef.current.setVolume(vol);
+      try {
+        ytPlayerRef.current.setVolume(vol);
+      } catch {
+        // ignore if player is initializing or destroyed
+      }
     }
   }, []);
 
@@ -1338,12 +1354,20 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (isMuted) {
       setIsMuted(false);
       if (ytPlayerRef.current && typeof ytPlayerRef.current.unMute === 'function') {
-        ytPlayerRef.current.unMute();
+        try {
+          ytPlayerRef.current.unMute();
+        } catch {
+          // ignore
+        }
       }
     } else {
       setIsMuted(true);
       if (ytPlayerRef.current && typeof ytPlayerRef.current.mute === 'function') {
-        ytPlayerRef.current.mute();
+        try {
+          ytPlayerRef.current.mute();
+        } catch {
+          // ignore
+        }
       }
     }
   }, [isMuted]);
@@ -1351,7 +1375,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const setPlaybackRate = useCallback((rate: number) => {
     setPlaybackRateState(rate);
     if (ytPlayerRef.current && typeof ytPlayerRef.current.setPlaybackRate === 'function') {
-      ytPlayerRef.current.setPlaybackRate(rate);
+      try {
+        ytPlayerRef.current.setPlaybackRate(rate);
+      } catch {
+        // ignore if player is initializing or destroyed
+      }
     }
   }, []);
 

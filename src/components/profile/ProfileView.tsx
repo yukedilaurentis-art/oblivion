@@ -75,10 +75,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onBack, onOpenSettings
   const cardBg = isLight
     ? 'bg-white border-black/10'
     : 'bg-zinc-950/90 border-white/10';
-  const pageBg = isLight ? 'bg-slate-50 text-slate-900' : 'bg-[var(--bg-primary)] text-white';
+  const pageBg = isLight ? 'bg-transparent text-slate-900' : 'bg-transparent text-white';
 
   return (
-    <div className={`min-h-screen pb-40 select-none ${pageBg}`}>
+    <div className={`min-h-screen pb-40 select-none settings-subpage-enter ${pageBg}`}>
       {/* Top Overlay Header with Safe Area */}
       <div className="relative">
         <div className="absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 sm:px-6 pt-[calc(env(safe-area-inset-top,0px)+1.25rem)]">
